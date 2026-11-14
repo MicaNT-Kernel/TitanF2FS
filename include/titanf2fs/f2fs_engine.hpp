@@ -178,6 +178,15 @@ public:
         return ReadBlock(blkAddr, &outNode);
     }
 
+    bool ReadInode(uint32_t ino, F2fsInode& outInode) {
+        F2fsNode node{};
+        if (!ReadNode(ino, node)) {
+            return false;
+        }
+        outInode = node.inode;
+        return true;
+    }
+
     bool ReadDirectory(uint32_t dirIno, std::vector<F2fsDirEntryInfo>& outEntries) {
         outEntries.clear();
         F2fsNode node{};
@@ -235,6 +244,21 @@ public:
 
         size_t bytesToRead = std::min(static_cast<uint64_t>(size), fileSize - fileOffset);
         outData.resize(bytesToRead);
+
+        if (inode.i_inline & F2FS_INLINE_DATA) {
+            constexpr size_t maxInline = DEF_ADDRS_PER_INODE * sizeof(uint32_t);
+            const uint8_t* pInline = reinterpret_cast<const uint8_t*>(inode.i_addr);
+            if (fileOffset < maxInline) {
+                size_t avail = std::min(bytesToRead, maxInline - static_cast<size_t>(fileOffset));
+                std::memcpy(outData.data(), pInline + fileOffset, avail);
+                if (avail < bytesToRead) {
+                    std::memset(outData.data() + avail, 0, bytesToRead - avail);
+                }
+            } else {
+                std::memset(outData.data(), 0, bytesToRead);
+            }
+            return true;
+        }
 
         size_t bytesDone = 0;
         uint64_t curOffset = fileOffset;

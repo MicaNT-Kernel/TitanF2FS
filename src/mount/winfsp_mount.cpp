@@ -1,56 +1,104 @@
 #include "titanf2fs/f2fs_engine.hpp"
+
+#ifdef _WIN32
 #include "titanf2fs/winfsp_bridge.hpp"
+#include <csignal>
+#include <atomic>
 #include <iostream>
-#include <string>
 #include <thread>
 #include <chrono>
 
+using namespace titanf2fs;
+
+namespace {
+std::atomic<bool> g_Running{true};
+WinFspMountSession g_Session;
+
+void SigHandler(int) {
+    std::cout << "\n[TitanF2FS Mount] Stop signal received. Unmounting volume cleanly...\n";
+    g_Running = false;
+    g_Session.unmount();
+}
+} // namespace
+
 int main(int argc, char* argv[]) {
-    if (argc < 2 || (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h" || std::string(argv[1]) == "/?"))) {
-        std::cout << "TitanF2FS WinFsp Mount Driver Bridge v1.0.0\n";
-        std::cout << "Usage: titanf2fs_mount <disk_image_or_device> <drive_letter:>\n";
-        std::cout << "Example: titanf2fs_mount C:\\storage\\flash_backup.img F:\n";
+    if (argc < 3) {
+        std::cout << "========================================================================\n";
+        std::cout << "    TitanF2FS Filesystem Mount Driver (WinFsp Userland Bridge)          \n";
+        std::cout << "========================================================================\n\n";
+        std::cout << "Usage: titanf2fs_mount <device_or_image_path> <drive_letter:> [options]\n\n";
+        std::cout << "Options:\n";
+        std::cout << "  --label <name>         Set volume label (default: F2FS Volume or disk label)\n";
+        std::cout << "  --readonly             Mount volume in read-only mode\n\n";
+        std::cout << "Examples:\n";
+        std::cout << "  titanf2fs_mount flash_backup.img F:\n";
+        std::cout << "  titanf2fs_mount \\\\.\\PhysicalDrive2 S: --label SamsungSD\n\n";
         return 0;
     }
 
-    if (argc < 3) {
-        std::cerr << "[-] Error: Missing drive letter.\n";
-        return 1;
+    std::string devicePath = argv[1];
+    std::string driveLetter = argv[2];
+    std::wstring volumeLabel;
+    bool labelSpecified = false;
+    bool readOnly = false;
+
+    for (int i = 3; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--readonly") {
+            readOnly = true;
+        } else if (arg == "--label" && i + 1 < argc) {
+            std::string lStr = argv[++i];
+            volumeLabel = std::wstring(lStr.begin(), lStr.end());
+            labelSpecified = true;
+        }
     }
 
-    std::string devPath = argv[1];
-    std::string driveLetterStr = argv[2];
-    std::wstring wDrive(driveLetterStr.begin(), driveLetterStr.end());
-
-    std::cout << "[+] Opening F2FS volume: " << devPath << "...\n";
-    auto engine = std::make_shared<titanf2fs::F2fsEngine>();
-    if (!engine->Open(devPath, true)) {
-        std::cerr << "[-] Error: Failed to open F2FS filesystem at " << devPath << "\n";
-        return 1;
+    if (driveLetter.size() == 1) {
+        driveLetter += ":";
+    } else if (driveLetter.size() > 2 && driveLetter[1] == ':') {
+        driveLetter = driveLetter.substr(0, 2);
     }
 
-    std::cout << "[+] F2FS Volume Label: " << engine->VolumeLabel() << "\n";
-    std::cout << "[+] Initializing WinFsp User-Mode Filesystem Bridge...\n";
-
-#ifdef _WIN32
-    auto& fsp = titanf2fs::WinFspApi::Get();
+    auto& fsp = WinFspApi::Get();
     if (!fsp.isAvailable()) {
-        std::cerr << "[-] Error: WinFsp runtime library (winfsp-x64.dll) is not installed or available on this system.\n";
-        return 2;
+        std::cerr << "[-] Error: WinFsp dynamic library (winfsp-x64.dll) was not found on this system.\n";
+        std::cerr << "    Please install WinFsp (https://winfsp.dev) to mount filesystems.\n";
+        return 1;
     }
 
-    titanf2fs::WinFspMountSession session(engine, wDrive);
-    if (!session.Start()) {
-        std::cerr << "[-] Error: Failed to mount F2FS volume to " << driveLetterStr << "\n";
-        return 3;
+    auto engine = std::make_shared<F2fsEngine>();
+    if (!engine->Open(devicePath, readOnly)) {
+        std::cerr << "[-] Error: Failed to open F2FS volume at " << devicePath << "\n";
+        return 1;
     }
 
-    std::cout << "[+] Volume successfully mounted to " << driveLetterStr << "\\. Press Ctrl+C to unmount...\n";
-    while (session.IsMounted()) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (!labelSpecified) {
+        std::string diskLabel = engine->VolumeLabel();
+        if (!diskLabel.empty()) {
+            volumeLabel = std::wstring(diskLabel.begin(), diskLabel.end());
+        } else {
+            volumeLabel = L"F2FS Volume";
+        }
     }
-#else
-    std::cout << "WinFsp mounting is supported on Windows NT only.\n";
-#endif
+
+    std::signal(SIGINT, SigHandler);
+    std::signal(SIGTERM, SigHandler);
+
+    if (!g_Session.mount(engine, driveLetter, volumeLabel)) {
+        std::cerr << "[-] Error: Failed to mount F2FS volume to " << driveLetter << "\n";
+        return 1;
+    }
+
+    std::cout << "[+] Press Ctrl+C to unmount and exit.\n";
+    while (g_Running && g_Session.IsMounted()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
     return 0;
 }
+#else
+int main() {
+    std::cout << "TitanF2FS WinFsp mounting is supported on Windows NT only.\n";
+    return 1;
+}
+#endif
