@@ -28,7 +28,13 @@ constexpr uint32_t SIZE_OF_DENTRY_BITMAP     = 27U;
 constexpr uint32_t SIZE_OF_DIR_ENTRY         = 11U;
 constexpr uint32_t SIZE_OF_RESERVED          = 3U;     // 4096 - (27 + 214*11 + 214*8) = 3
 constexpr uint32_t DEF_ADDRS_PER_INODE       = 923U;
+constexpr uint32_t ADDRS_PER_BLOCK           = 1018U;  // (4096 - 24) / 4 = 1018
+constexpr uint32_t NIDS_PER_BLOCK            = 1018U;
 constexpr uint32_t F2FS_NAME_LEN             = 255U;
+
+constexpr uint32_t NR_INLINE_DENTRY          = 182U;
+constexpr uint32_t SIZE_OF_INLINE_BITMAP     = 23U;    // (182 + 7) / 8 = 23
+constexpr uint32_t SIZE_OF_INLINE_RESERVED   = 1U;     // 3482 bytes total
 
 // Inline flags (i_inline)
 constexpr uint8_t F2FS_INLINE_XATTR          = 0x01;
@@ -160,6 +166,17 @@ struct F2fsDentryBlock {
 static_assert(sizeof(F2fsDentryBlock) == 4096, "F2fsDentryBlock must be exactly 4096 bytes");
 
 // ============================================================================
+// Inline Directory Block (struct f2fs_inline_dentry) - 3482 bytes inside inode
+// ============================================================================
+struct F2fsInlineDentry {
+    uint8_t      dentry_bitmap[SIZE_OF_INLINE_BITMAP]; // 23 bytes
+    uint8_t      reserved[SIZE_OF_INLINE_RESERVED];    // 1 byte
+    F2fsDirEntry dentry[NR_INLINE_DENTRY];             // 182 * 11 = 2002 bytes
+    uint8_t      filename[NR_INLINE_DENTRY][F2FS_SLOT_LEN]; // 182 * 8 = 1456 bytes
+};
+static_assert(sizeof(F2fsInlineDentry) == 3482, "F2fsInlineDentry must be exactly 3482 bytes");
+
+// ============================================================================
 // Node Footer (struct node_footer) - 24 bytes at end of each 4KB f2fs_node
 // ============================================================================
 struct F2fsNodeFooter {
@@ -203,12 +220,30 @@ struct F2fsInode {
 };
 
 // ============================================================================
+// Direct Node Block (struct direct_node) - 4072 bytes
+// ============================================================================
+struct F2fsDirectNode {
+    uint32_t addr[ADDRS_PER_BLOCK];
+};
+static_assert(sizeof(F2fsDirectNode) == 4072, "F2fsDirectNode must be 4072 bytes");
+
+// ============================================================================
+// Indirect Node Block (struct indirect_node) - 4072 bytes
+// ============================================================================
+struct F2fsIndirectNode {
+    uint32_t nid[NIDS_PER_BLOCK];
+};
+static_assert(sizeof(F2fsIndirectNode) == 4072, "F2fsIndirectNode must be 4072 bytes");
+
+// ============================================================================
 // Full 4KB F2FS Node Block (struct f2fs_node) - 4096 bytes
 // ============================================================================
 struct F2fsNode {
     union {
-        F2fsInode inode;
-        uint8_t   raw[4096 - sizeof(F2fsNodeFooter)];
+        F2fsInode        inode;
+        F2fsDirectNode   dn;
+        F2fsIndirectNode in;
+        uint8_t          raw[4096 - sizeof(F2fsNodeFooter)];
     };
     F2fsNodeFooter footer;
 };

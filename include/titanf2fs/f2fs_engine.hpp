@@ -10,6 +10,7 @@
 #include <cmath>
 #include <iostream>
 #include <algorithm>
+#include <unordered_map>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -81,6 +82,8 @@ public:
             fileStream_.close();
         }
 #endif
+        natBitmap_.clear();
+        natJournalCache_.clear();
         isOpen_ = false;
     }
 
@@ -142,28 +145,55 @@ public:
         return ReadBytes(byteOffset, blockSize_, outBuf);
     }
 
+    uint32_t CalculateNatBlockAddr(uint32_t nid) const {
+        constexpr uint32_t NAT_ENTRY_PER_BLOCK = 455;
+        uint32_t blockOff = nid / NAT_ENTRY_PER_BLOCK;
+        uint32_t logBlocksPerSeg = sb_.log_blocks_per_seg;
+        if (logBlocksPerSeg == 0) logBlocksPerSeg = 9; // 512 blocks per segment
+        uint32_t blocksPerSeg = 1U << logBlocksPerSeg;
+
+        uint32_t segOff = blockOff >> logBlocksPerSeg;
+        uint32_t blkAddr = sb_.nat_blkaddr +
+                           (segOff << (logBlocksPerSeg + 1)) +
+                           (blockOff & (blocksPerSeg - 1));
+
+        // Test NAT version bitmap
+        if (!natBitmap_.empty()) {
+            size_t byteIdx = blockOff / 8;
+            uint8_t bitMask = 1 << (blockOff % 8);
+            if (byteIdx < natBitmap_.size() && (natBitmap_[byteIdx] & bitMask)) {
+                blkAddr += blocksPerSeg;
+            }
+        }
+
+        return blkAddr;
+    }
+
     bool ResolveNodeBlock(uint32_t nid, uint32_t& outBlkAddr) {
         if (nid == 0) return false;
 
-        // In F2FS, Node 3 is the root directory
-        if (nid == rootIno_) {
-            // Check NAT entry first
-            uint64_t natOffset = static_cast<uint64_t>(sb_.nat_blkaddr) * blockSize_ + (nid * sizeof(F2fsNatEntry));
-            F2fsNatEntry natEntry{};
-            if (ReadBytes(natOffset, sizeof(F2fsNatEntry), &natEntry) && natEntry.block_addr != 0) {
-                outBlkAddr = natEntry.block_addr;
-                return true;
-            }
-            // Fallback to start of main area
-            outBlkAddr = sb_.main_blkaddr;
-            return true;
+        // 1. Check NAT Journal cache first
+        auto it = natJournalCache_.find(nid);
+        if (it != natJournalCache_.end()) {
+            outBlkAddr = it->second;
+            return outBlkAddr != 0;
         }
 
-        // General NAT lookup
-        uint64_t natOffset = static_cast<uint64_t>(sb_.nat_blkaddr) * blockSize_ + (nid * sizeof(F2fsNatEntry));
+        // 2. Resolve via NAT Table with version bitmap
+        uint32_t natBlk = CalculateNatBlockAddr(nid);
+        constexpr uint32_t NAT_ENTRY_PER_BLOCK = 455;
+        uint32_t entryIndex = nid % NAT_ENTRY_PER_BLOCK;
+
+        uint64_t natOffset = static_cast<uint64_t>(natBlk) * blockSize_ + (entryIndex * sizeof(F2fsNatEntry));
         F2fsNatEntry natEntry{};
         if (ReadBytes(natOffset, sizeof(F2fsNatEntry), &natEntry) && natEntry.block_addr != 0) {
             outBlkAddr = natEntry.block_addr;
+            return true;
+        }
+
+        // 3. Fallback for root inode if not explicitly in NAT
+        if (nid == rootIno_) {
+            outBlkAddr = sb_.main_blkaddr;
             return true;
         }
 
@@ -187,6 +217,108 @@ public:
         return true;
     }
 
+    bool ResolveDataBlock(const F2fsInode& inode, uint32_t logicalBlock, uint32_t& outPhysicalBlock) {
+        outPhysicalBlock = 0;
+
+        // Level 0: Direct blocks inside inode (0 .. 922)
+        if (logicalBlock < DEF_ADDRS_PER_INODE) {
+            outPhysicalBlock = inode.i_addr[logicalBlock];
+            return true;
+        }
+
+        uint32_t b = logicalBlock - DEF_ADDRS_PER_INODE;
+
+        // Level 1: Direct node 1 (inode.i_nid[0]) - blocks 923 .. 1940
+        if (b < ADDRS_PER_BLOCK) {
+            uint32_t nid = inode.i_nid[0];
+            if (nid == 0) return true; // Sparse hole
+            F2fsNode node{};
+            if (!ReadNode(nid, node)) return false;
+            outPhysicalBlock = node.dn.addr[b];
+            return true;
+        }
+        b -= ADDRS_PER_BLOCK;
+
+        // Level 1: Direct node 2 (inode.i_nid[1]) - blocks 1941 .. 2958
+        if (b < ADDRS_PER_BLOCK) {
+            uint32_t nid = inode.i_nid[1];
+            if (nid == 0) return true;
+            F2fsNode node{};
+            if (!ReadNode(nid, node)) return false;
+            outPhysicalBlock = node.dn.addr[b];
+            return true;
+        }
+        b -= ADDRS_PER_BLOCK;
+
+        // Level 2: Indirect node 1 (inode.i_nid[2]) - 1018 * 1018 = 1,036,324 blocks (~4.04 GB)
+        constexpr uint64_t indirectBlks = static_cast<uint64_t>(ADDRS_PER_BLOCK) * NIDS_PER_BLOCK;
+        if (static_cast<uint64_t>(b) < indirectBlks) {
+            uint32_t indNid = inode.i_nid[2];
+            if (indNid == 0) return true;
+            F2fsNode indNode{};
+            if (!ReadNode(indNid, indNode)) return false;
+
+            uint32_t dnodeIdx = b / ADDRS_PER_BLOCK;
+            uint32_t ofsInDnode = b % ADDRS_PER_BLOCK;
+            uint32_t dirNid = indNode.in.nid[dnodeIdx];
+            if (dirNid == 0) return true;
+
+            F2fsNode dirNode{};
+            if (!ReadNode(dirNid, dirNode)) return false;
+            outPhysicalBlock = dirNode.dn.addr[ofsInDnode];
+            return true;
+        }
+        b -= static_cast<uint32_t>(indirectBlks);
+
+        // Level 2: Indirect node 2 (inode.i_nid[3]) - another ~4.04 GB
+        if (static_cast<uint64_t>(b) < indirectBlks) {
+            uint32_t indNid = inode.i_nid[3];
+            if (indNid == 0) return true;
+            F2fsNode indNode{};
+            if (!ReadNode(indNid, indNode)) return false;
+
+            uint32_t dnodeIdx = b / ADDRS_PER_BLOCK;
+            uint32_t ofsInDnode = b % ADDRS_PER_BLOCK;
+            uint32_t dirNid = indNode.in.nid[dnodeIdx];
+            if (dirNid == 0) return true;
+
+            F2fsNode dirNode{};
+            if (!ReadNode(dirNid, dirNode)) return false;
+            outPhysicalBlock = dirNode.dn.addr[ofsInDnode];
+            return true;
+        }
+        b -= static_cast<uint32_t>(indirectBlks);
+
+        // Level 3: Double indirect node (inode.i_nid[4]) - up to ~4.12 TB
+        constexpr uint64_t dindirectBlks = indirectBlks * NIDS_PER_BLOCK;
+        if (static_cast<uint64_t>(b) < dindirectBlks) {
+            uint32_t dindNid = inode.i_nid[4];
+            if (dindNid == 0) return true;
+            F2fsNode dindNode{};
+            if (!ReadNode(dindNid, dindNode)) return false;
+
+            uint32_t indIdx = static_cast<uint32_t>(b / indirectBlks);
+            uint32_t rem = static_cast<uint32_t>(b % indirectBlks);
+            uint32_t indNid = dindNode.in.nid[indIdx];
+            if (indNid == 0) return true;
+
+            F2fsNode indNode{};
+            if (!ReadNode(indNid, indNode)) return false;
+
+            uint32_t dnodeIdx = rem / ADDRS_PER_BLOCK;
+            uint32_t ofsInDnode = rem % ADDRS_PER_BLOCK;
+            uint32_t dirNid = indNode.in.nid[dnodeIdx];
+            if (dirNid == 0) return true;
+
+            F2fsNode dirNode{};
+            if (!ReadNode(dirNid, dirNode)) return false;
+            outPhysicalBlock = dirNode.dn.addr[ofsInDnode];
+            return true;
+        }
+
+        return false;
+    }
+
     bool ReadDirectory(uint32_t dirIno, std::vector<F2fsDirEntryInfo>& outEntries) {
         outEntries.clear();
         F2fsNode node{};
@@ -202,10 +334,44 @@ public:
         uint32_t pino = node.inode.i_pino != 0 ? node.inode.i_pino : dirIno;
         outEntries.push_back({pino, "..", F2FS_FT_DIR});
 
-        // 1. Check direct dentry blocks
-        for (uint32_t b = 0; b < 10; ++b) {
-            uint32_t blkAddr = node.inode.i_addr[b];
-            if (blkAddr == 0 || blkAddr == 0xFFFFFFFFU) continue;
+        // 1. Inline dentries (F2FS_INLINE_DENTRY): mkfs.f2fs and Linux kernel default for small directories
+        if (node.inode.i_inline & F2FS_INLINE_DENTRY) {
+            const auto* inlineDentry = reinterpret_cast<const F2fsInlineDentry*>(node.inode.i_addr);
+            for (uint32_t i = 0; i < NR_INLINE_DENTRY; ++i) {
+                uint32_t byteIdx = i / 8;
+                uint8_t bitMask = 1 << (i % 8);
+                if (byteIdx < SIZE_OF_INLINE_BITMAP && (inlineDentry->dentry_bitmap[byteIdx] & bitMask)) {
+                    const auto& de = inlineDentry->dentry[i];
+                    uint16_t nameLen = de.name_len;
+                    if (nameLen > 0 && nameLen <= F2FS_NAME_LEN && de.ino != 0) {
+                        std::string name;
+                        uint32_t slotsNeeded = (nameLen + F2FS_SLOT_LEN - 1) / F2FS_SLOT_LEN;
+                        for (uint32_t s = 0; s < slotsNeeded && (i + s) < NR_INLINE_DENTRY; ++s) {
+                            size_t copyBytes = std::min(size_t(F2FS_SLOT_LEN), size_t(nameLen - name.size()));
+                            name.append(reinterpret_cast<const char*>(inlineDentry->filename[i + s]), copyBytes);
+                        }
+                        if (name != "." && name != "..") {
+                            outEntries.push_back({de.ino, std::move(name), de.file_type});
+                        }
+                        if (slotsNeeded > 1) {
+                            i += slotsNeeded - 1;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        // 2. Regular directory blocks (via ResolveDataBlock)
+        uint32_t totalDirBlocks = static_cast<uint32_t>((node.inode.i_size + blockSize_ - 1) / blockSize_);
+        if (totalDirBlocks == 0) totalDirBlocks = 10;
+        totalDirBlocks = std::min(totalDirBlocks, 2048U);
+
+        for (uint32_t b = 0; b < totalDirBlocks; ++b) {
+            uint32_t blkAddr = 0;
+            if (!ResolveDataBlock(node.inode, b, blkAddr) || blkAddr == 0 || blkAddr == 0xFFFFFFFFU) {
+                continue;
+            }
 
             F2fsDentryBlock dblk{};
             if (!ReadBlock(blkAddr, &dblk)) continue;
@@ -268,8 +434,8 @@ public:
             uint32_t blockOffset = static_cast<uint32_t>(curOffset % blockSize_);
             uint32_t chunk = std::min(blockSize_ - blockOffset, static_cast<uint32_t>(bytesToRead - bytesDone));
 
-            uint32_t physicalBlock = (logicalBlock < DEF_ADDRS_PER_INODE) ? inode.i_addr[logicalBlock] : 0;
-            if (physicalBlock != 0 && physicalBlock != 0xFFFFFFFFU) {
+            uint32_t physicalBlock = 0;
+            if (ResolveDataBlock(inode, logicalBlock, physicalBlock) && physicalBlock != 0 && physicalBlock != 0xFFFFFFFFU) {
                 uint64_t diskOffset = (static_cast<uint64_t>(physicalBlock) * blockSize_) + blockOffset;
                 if (!ReadBytes(diskOffset, chunk, outData.data() + bytesDone)) {
                     return false;
@@ -624,12 +790,88 @@ private:
         label_ = std::string(wLabel.begin(), wLabel.end());
         if (label_.empty()) label_ = "Flash Storage";
 
-        // Read Checkpoint
-        uint64_t cpOffset = static_cast<uint64_t>(sb_.cp_blkaddr) * blockSize_;
-        ReadBytes(cpOffset, sizeof(F2fsCheckpoint), &cp_);
+        // Read Checkpoints: F2FS maintains two checkpoint packs for crash consistency
+        uint32_t blksPerSeg = 1U << sb_.log_blocks_per_seg;
+        if (blksPerSeg == 0) blksPerSeg = F2FS_BLOCKS_PER_SEGMENT;
+
+        F2fsCheckpoint cp0{};
+        uint64_t cp0Offset = static_cast<uint64_t>(sb_.cp_blkaddr) * blockSize_;
+        ReadBytes(cp0Offset, sizeof(F2fsCheckpoint), &cp0);
+
+        F2fsCheckpoint cp1{};
+        uint64_t cp1Offset = static_cast<uint64_t>(sb_.cp_blkaddr + blksPerSeg) * blockSize_;
+        ReadBytes(cp1Offset, sizeof(F2fsCheckpoint), &cp1);
+
+        if (cp1.checkpoint_ver > cp0.checkpoint_ver) {
+            cp_ = cp1;
+            activeCpBlkAddr_ = sb_.cp_blkaddr + blksPerSeg;
+        } else {
+            cp_ = cp0;
+            activeCpBlkAddr_ = sb_.cp_blkaddr;
+        }
+
+        // Load NAT version bitmap & journal
+        LoadNatBitmap();
+        LoadNatJournal();
 
         isOpen_ = true;
         return true;
+    }
+
+    void LoadNatBitmap() {
+        natBitmap_.clear();
+        uint32_t natBytes = cp_.nat_ver_bitmap_bytesize;
+        if (natBytes == 0) return;
+
+        size_t totalCpHeaderBytes = blockSize_ * (1 + sb_.cp_payload);
+        std::vector<uint8_t> fullCpData(totalCpHeaderBytes, 0);
+        if (!ReadBytes(static_cast<uint64_t>(activeCpBlkAddr_) * blockSize_, totalCpHeaderBytes, fullCpData.data())) {
+            return;
+        }
+
+        constexpr size_t bitmapStartOffset = 0xC0; // Offset of sit_nat_version_bitmap in f2fs_checkpoint
+        size_t natBitmapOffset = bitmapStartOffset + cp_.sit_ver_bitmap_bytesize;
+
+        if (natBitmapOffset + natBytes <= fullCpData.size()) {
+            natBitmap_.assign(fullCpData.begin() + natBitmapOffset, fullCpData.begin() + natBitmapOffset + natBytes);
+        }
+    }
+
+    void LoadNatJournal() {
+        natJournalCache_.clear();
+        if (cp_.cp_pack_total_block_count == 0) return;
+
+        uint32_t startSum = cp_.cp_pack_start_sum;
+        uint32_t endSum = cp_.cp_pack_total_block_count > 1 ? (cp_.cp_pack_total_block_count - 1) : 1;
+
+        std::vector<uint8_t> blockBuf(blockSize_, 0);
+        for (uint32_t blk = startSum; blk < endSum; ++blk) {
+            uint32_t sumBlkAddr = activeCpBlkAddr_ + blk;
+            if (!ReadBlock(sumBlkAddr, blockBuf.data())) continue;
+
+            // Check footer at end of block
+            constexpr size_t footerOffset = 4096 - 5;
+            uint8_t entryType = blockBuf[footerOffset];
+            if (entryType == 1) { // SUM_TYPE_NODE
+                // The journal resides at byte offset 3584 (after 512 * 7-byte summary entries)
+                constexpr size_t journalOffset = 3584;
+                if (journalOffset + sizeof(uint16_t) <= blockBuf.size()) {
+                    uint16_t nNats = *reinterpret_cast<const uint16_t*>(blockBuf.data() + journalOffset);
+                    if (nNats > 0 && nNats <= 64) {
+                        const uint8_t* pEntries = blockBuf.data() + journalOffset + sizeof(uint16_t);
+                        constexpr size_t entrySize = 4 + sizeof(F2fsNatEntry);
+                        for (uint16_t j = 0; j < nNats; ++j) {
+                            if (journalOffset + sizeof(uint16_t) + (j + 1) * entrySize > footerOffset) break;
+                            uint32_t nid = *reinterpret_cast<const uint32_t*>(pEntries + (j * entrySize));
+                            const auto* ne = reinterpret_cast<const F2fsNatEntry*>(pEntries + (j * entrySize) + 4);
+                            if (nid != 0 && ne->block_addr != 0) {
+                                natJournalCache_[nid] = ne->block_addr;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     std::string path_;
@@ -642,6 +884,9 @@ private:
     std::string label_;
     F2fsSuperBlock sb_{};
     F2fsCheckpoint cp_{};
+    uint32_t activeCpBlkAddr_{512};
+    std::vector<uint8_t> natBitmap_;
+    std::unordered_map<uint32_t, uint32_t> natJournalCache_;
 
 #ifdef _WIN32
     HANDLE hFile_{INVALID_HANDLE_VALUE};

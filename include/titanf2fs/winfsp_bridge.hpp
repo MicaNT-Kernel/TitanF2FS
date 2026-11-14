@@ -271,6 +271,7 @@ public:
         volParams_.FileInfoTimeout = 1000;
         volParams_.CasePreservedNames = 1;
         volParams_.UnicodeOnDisk = 1;
+        volParams_.ReadOnlyVolume = 1;
         std::wcsncpy(volParams_.FileSystemName, L"F2FS", 15);
 
         std::memset(&iface_, 0, sizeof(iface_));
