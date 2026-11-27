@@ -22,19 +22,39 @@ constexpr uint32_t F2FS_ROOT_INO             = 3U;     // Root directory inode
 constexpr uint32_t F2FS_NODE_INO             = 1U;     // Node inode
 constexpr uint32_t F2FS_META_INO             = 2U;     // Meta inode
 
+// Special physical block addresses
+constexpr uint32_t NULL_ADDR                 = 0x00000000U;
+constexpr uint32_t NEW_ADDR                  = 0xFFFFFFFFU;
+constexpr uint32_t COMPRESS_ADDR             = 0xFFFFFFFEU;
+
 constexpr uint32_t NR_DENTRY_IN_BLOCK        = 214U;
 constexpr uint32_t F2FS_SLOT_LEN             = 8U;
 constexpr uint32_t SIZE_OF_DENTRY_BITMAP     = 27U;
 constexpr uint32_t SIZE_OF_DIR_ENTRY         = 11U;
 constexpr uint32_t SIZE_OF_RESERVED          = 3U;     // 4096 - (27 + 214*11 + 214*8) = 3
 constexpr uint32_t DEF_ADDRS_PER_INODE       = 923U;
+constexpr uint32_t DEF_INLINE_RESERVED_SIZE  = 1U;     // 1 * sizeof(__le32) = 4 bytes before inline data/dentry
+constexpr uint32_t DEFAULT_INLINE_XATTR_ADDRS = 50U;   // 50 * sizeof(__le32) = 200 bytes at end of i_addr
 constexpr uint32_t ADDRS_PER_BLOCK           = 1018U;  // (4096 - 24) / 4 = 1018
 constexpr uint32_t NIDS_PER_BLOCK            = 1018U;
 constexpr uint32_t F2FS_NAME_LEN             = 255U;
 
+// Summary & Journal constants
+constexpr uint32_t SUM_JOURNAL_SIZE          = 507U;
+constexpr uint32_t NAT_JOURNAL_ENTRY_SIZE    = 13U;    // 4-byte nid + 9-byte F2fsNatEntry
+constexpr uint32_t NAT_JOURNAL_ENTRIES       = (SUM_JOURNAL_SIZE - 2U) / NAT_JOURNAL_ENTRY_SIZE; // 38
+constexpr uint8_t  SUM_TYPE_DATA             = 0U;
+constexpr uint8_t  SUM_TYPE_NODE             = 1U;
+
+// Default inline dentry constants (inline_xattr=50, extra_isize=0 -> 3488 bytes)
 constexpr uint32_t NR_INLINE_DENTRY          = 182U;
 constexpr uint32_t SIZE_OF_INLINE_BITMAP     = 23U;    // (182 + 7) / 8 = 23
-constexpr uint32_t SIZE_OF_INLINE_RESERVED   = 1U;     // 3482 bytes total
+constexpr uint32_t SIZE_OF_INLINE_RESERVED   = 7U;     // 3488 - (23 + 182*11 + 182*8) = 7
+
+// Superblock feature flags
+constexpr uint32_t F2FS_FEATURE_EXTRA_ATTR          = 0x0008U;
+constexpr uint32_t F2FS_FEATURE_FLEXIBLE_INLINE_XATTR = 0x0040U;
+constexpr uint32_t F2FS_FEATURE_SB_CHKSUM           = 0x0800U;
 
 // Inline flags (i_inline)
 constexpr uint8_t F2FS_INLINE_XATTR          = 0x01;
@@ -42,6 +62,8 @@ constexpr uint8_t F2FS_INLINE_DATA           = 0x02;
 constexpr uint8_t F2FS_INLINE_DENTRY         = 0x04;
 constexpr uint8_t F2FS_DATA_EXIST            = 0x08;
 constexpr uint8_t F2FS_INLINE_DOTS           = 0x10;
+constexpr uint8_t F2FS_EXTRA_ATTR            = 0x20;
+constexpr uint8_t F2FS_PIN_FILE              = 0x40;
 
 // Directory entry file types
 constexpr uint8_t F2FS_FT_UNKNOWN            = 0;
@@ -64,6 +86,7 @@ constexpr uint32_t CP_UMOUNT_FLAG            = 0x00000001U;
 constexpr uint32_t CP_COMPACT_SUM_FLAG       = 0x00000004U;
 constexpr uint32_t CP_NAT_BITS_FLAG          = 0x00000080U;
 constexpr uint32_t CP_TRIMMED_FLAG           = 0x00000100U;
+constexpr uint32_t CP_LARGE_NAT_BITMAP_FLAG  = 0x00000400U;
 
 #pragma pack(push, 1)
 
@@ -99,7 +122,7 @@ struct F2fsSuperBlock {
     uint32_t node_ino;                 // 0x64: Node inode number (1)
     uint32_t meta_ino;                 // 0x68: Meta inode number (2)
     uint8_t  uuid[16];                 // 0x6C: 128-bit volume UUID
-    uint16_t volume_name[512];         // 0x7C: UTF-16 volume label
+    uint16_t volume_name[512];         // 0x7C: UTF-16LE volume label
     uint32_t extension_count;          // 0x47C: Extension count
     uint8_t  extension_list[64][8];    // 0x480: Extension strings
     uint32_t cp_payload;               // 0x680: Checkpoint payload blocks
@@ -110,12 +133,12 @@ struct F2fsSuperBlock {
     uint8_t  encrypt_pw_salt[16];      // 0x889 (2185): Salt
     uint8_t  devs_and_quotas[609];     // 0x899 (2201): Devices, quotas, and error status
     uint8_t  reserved[258];            // 0xAFA (2810): Reserved region
-    uint32_t crc;                      // 0xBFC (3068): Superblock CRC32C
+    uint32_t crc;                      // 0xBFC (3068): Superblock F2fsCrc32
 };
 static_assert(sizeof(F2fsSuperBlock) == 3072, "F2fsSuperBlock must be exactly 3072 bytes");
 
 // ============================================================================
-// F2FS Checkpoint (struct f2fs_checkpoint) - 192 bytes base
+// F2FS Checkpoint (struct f2fs_checkpoint) - 192 bytes base + bitmap start
 // ============================================================================
 struct F2fsCheckpoint {
     uint64_t checkpoint_ver;           // 0x00 (0): Checkpoint version
@@ -128,15 +151,15 @@ struct F2fsCheckpoint {
     uint16_t cur_node_blkoff[8];       // 0x44 (68): Current node block offsets (8)
     uint32_t cur_data_segno[8];        // 0x54 (84): Current data segments (8)
     uint16_t cur_data_blkoff[8];       // 0x74 (116): Current data block offsets (8)
-    uint32_t ckpt_flags;               // 0x84 (132): Checkpoint flags (e.g. 0x185)
+    uint32_t ckpt_flags;               // 0x84 (132): Checkpoint flags
     uint32_t cp_pack_total_block_count;// 0x88 (136): CP pack total blocks
     uint32_t cp_pack_start_sum;        // 0x8C (140): Start block of data summary
     uint32_t valid_node_count;         // 0x90 (144): Valid node count
     uint32_t valid_inode_count;        // 0x94 (148): Valid inode count
     uint32_t next_free_nid;            // 0x98 (152): Next free node ID
-    uint32_t sit_ver_bitmap_bytesize;  // 0x9C (156): SIT version bitmap size (64)
-    uint32_t nat_ver_bitmap_bytesize;  // 0xA0 (160): NAT version bitmap size (64 or 256)
-    uint32_t checksum_offset;          // 0xA4 (164): Checksum offset (0xFFC)
+    uint32_t sit_ver_bitmap_bytesize;  // 0x9C (156): SIT version bitmap size
+    uint32_t nat_ver_bitmap_bytesize;  // 0xA0 (160): NAT version bitmap size
+    uint32_t checksum_offset;          // 0xA4 (164): Checksum offset
     uint64_t elapsed_time;             // 0xA8 (168): Elapsed time
     uint8_t  alloc_type[16];           // 0xB0 (176): Allocation types (16)
     uint8_t  sit_nat_version_bitmap[64];//0xC0 (192): Version bitmaps
@@ -166,15 +189,16 @@ struct F2fsDentryBlock {
 static_assert(sizeof(F2fsDentryBlock) == 4096, "F2fsDentryBlock must be exactly 4096 bytes");
 
 // ============================================================================
-// Inline Directory Block (struct f2fs_inline_dentry) - 3482 bytes inside inode
+// Default Inline Directory Block (inline_xattr=50, extra_isize=0 -> 3488 bytes)
+// Starts at &i_addr[DEF_INLINE_RESERVED_SIZE] (+ extra_isize when F2FS_EXTRA_ATTR set)
 // ============================================================================
 struct F2fsInlineDentry {
     uint8_t      dentry_bitmap[SIZE_OF_INLINE_BITMAP]; // 23 bytes
-    uint8_t      reserved[SIZE_OF_INLINE_RESERVED];    // 1 byte
+    uint8_t      reserved[SIZE_OF_INLINE_RESERVED];    // 7 bytes
     F2fsDirEntry dentry[NR_INLINE_DENTRY];             // 182 * 11 = 2002 bytes
     uint8_t      filename[NR_INLINE_DENTRY][F2FS_SLOT_LEN]; // 182 * 8 = 1456 bytes
 };
-static_assert(sizeof(F2fsInlineDentry) == 3482, "F2fsInlineDentry must be exactly 3482 bytes");
+static_assert(sizeof(F2fsInlineDentry) == 3488, "F2fsInlineDentry default size must be 3488 bytes");
 
 // ============================================================================
 // Node Footer (struct node_footer) - 24 bytes at end of each 4KB f2fs_node
@@ -257,8 +281,21 @@ struct F2fsNatEntry {
     uint32_t ino;                      // Inode number
     uint32_t block_addr;               // Physical block address
 };
+static_assert(sizeof(F2fsNatEntry) == 9, "F2fsNatEntry must be 9 bytes");
 
 #pragma pack(pop)
+
+// Dynamic inline layout computed per inode (honors DEF_INLINE_RESERVED_SIZE + extra_isize + inline_xattr)
+struct F2fsInodeLayout {
+    uint32_t extraSlots{0};            // extra_isize / 4
+    uint32_t xattrSlots{0};            // inline xattr slots at end of i_addr
+    uint32_t addrPerInode{DEF_ADDRS_PER_INODE};
+    size_t   inlineOffsetBytes{4};     // Byte offset into i_addr where inline data/dentry starts
+    size_t   maxInlineBytes{0};        // Available bytes for inline data/dentry
+    uint32_t nrInlineDentry{0};        // Dynamic NR_INLINE_DENTRY
+    size_t   inlineBitmapBytes{0};     // (nrInlineDentry + 7) / 8
+    size_t   inlineReservedBytes{0};   // Padding between bitmap and dentry[]
+};
 
 // ============================================================================
 // In-Memory Representation Models

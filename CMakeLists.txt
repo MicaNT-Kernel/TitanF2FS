@@ -32,6 +32,9 @@ target_include_directories(titanf2fs_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/
 # Test Suite Executable
 add_executable(titanf2fs_tests tests/test_f2fs.cpp)
 target_link_libraries(titanf2fs_tests PRIVATE titanf2fs_core)
+if (WIN32)
+    target_link_libraries(titanf2fs_tests PRIVATE advapi32)
+endif()
 
 # CLI Formatting Tool
 add_executable(titanf2fs_format src/tools/titanf2fs_format.cpp)
@@ -100,3 +103,7 @@ if (WIN32)
 endif()
 
 include(CPack)
+
+# CTest registration
+enable_testing()
+add_test(NAME TitanF2FSTests COMMAND titanf2fs_tests)
