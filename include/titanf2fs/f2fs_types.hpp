@@ -39,12 +39,30 @@ constexpr uint32_t ADDRS_PER_BLOCK           = 1018U;  // (4096 - 24) / 4 = 1018
 constexpr uint32_t NIDS_PER_BLOCK            = 1018U;
 constexpr uint32_t F2FS_NAME_LEN             = 255U;
 
-// Summary & Journal constants
+// Summary, Journal, NAT, & SIT constants
 constexpr uint32_t SUM_JOURNAL_SIZE          = 507U;
+constexpr uint32_t NAT_ENTRY_PER_BLOCK       = 455U;   // 4096 / 9 = 455
 constexpr uint32_t NAT_JOURNAL_ENTRY_SIZE    = 13U;    // 4-byte nid + 9-byte F2fsNatEntry
 constexpr uint32_t NAT_JOURNAL_ENTRIES       = (SUM_JOURNAL_SIZE - 2U) / NAT_JOURNAL_ENTRY_SIZE; // 38
 constexpr uint8_t  SUM_TYPE_DATA             = 0U;
 constexpr uint8_t  SUM_TYPE_NODE             = 1U;
+
+constexpr uint32_t SIT_VBLOCK_MAP_SIZE       = 64U;    // 512 bits = 1 bit per block in 2MB segment
+constexpr uint32_t SIT_ENTRY_PER_BLOCK       = 55U;    // 4096 / 74 = 55
+constexpr uint16_t SIT_VBLOCKS_MASK          = 0x03FFU; // Lower 10 bits: valid block count (0..512)
+constexpr uint16_t SIT_VBLOCKS_SHIFT         = 10U;     // Upper 6 bits: segment type (CURSEG_*)
+
+// F2FS current segment temperature/type indices
+constexpr uint8_t  CURSEG_HOT_DATA           = 0U;
+constexpr uint8_t  CURSEG_WARM_DATA          = 1U;
+constexpr uint8_t  CURSEG_COLD_DATA          = 2U;
+constexpr uint8_t  CURSEG_HOT_NODE           = 3U;
+constexpr uint8_t  CURSEG_WARM_NODE          = 4U;
+constexpr uint8_t  CURSEG_COLD_NODE          = 5U;
+
+// Integrity metadata markers (backwards-compatible with legacy/untagged mock nodes)
+constexpr uint32_t F2FS_NODE_FLAG_CHKSUM     = 0x80000000U; // footer.padding holds F2fsCrc32 over node[0..4092)
+constexpr uint32_t F2FS_EXT_CRC_MAGIC        = 0x46324352U; // "F2CR" stored in i_ext[0..3] with data CRC32C in [4..7]
 
 // Default inline dentry constants (inline_xattr=50, extra_isize=0 -> 3488 bytes)
 constexpr uint32_t NR_INLINE_DENTRY          = 182U;
@@ -283,6 +301,57 @@ struct F2fsNatEntry {
 };
 static_assert(sizeof(F2fsNatEntry) == 9, "F2fsNatEntry must be 9 bytes");
 
+// ============================================================================
+// NAT Block (struct f2fs_nat_block) - 4096 bytes
+// ============================================================================
+struct F2fsNatBlock {
+    F2fsNatEntry entries[NAT_ENTRY_PER_BLOCK]; // 455 * 9 = 4095 bytes
+    uint8_t      padding;                      // 1 byte padding -> 4096 bytes
+};
+static_assert(sizeof(F2fsNatBlock) == 4096, "F2fsNatBlock must be 4096 bytes");
+
+// ============================================================================
+// Segment Information Table (SIT) Entry (struct f2fs_sit_entry) - 74 bytes
+// ============================================================================
+struct F2fsSitEntry {
+    uint16_t vblocks;                         // [9:0] valid block count, [15:10] segment type
+    uint8_t  valid_map[SIT_VBLOCK_MAP_SIZE];  // 512-bit MSB-first valid block bitmap
+    uint64_t mtime;                           // Last modification time (seconds)
+};
+static_assert(sizeof(F2fsSitEntry) == 74, "F2fsSitEntry must be 74 bytes");
+
+// ============================================================================
+// SIT Block (struct f2fs_sit_block) - 4096 bytes
+// ============================================================================
+struct F2fsSitBlock {
+    F2fsSitEntry entries[SIT_ENTRY_PER_BLOCK]; // 55 * 74 = 4070 bytes
+    uint8_t      padding[26];                  // Pad to 4096 bytes
+};
+static_assert(sizeof(F2fsSitBlock) == 4096, "F2fsSitBlock must be 4096 bytes");
+
+// ============================================================================
+// Segment Summary Area (SSA) Entry, Footer, and Block - 4096 bytes
+// ============================================================================
+struct F2fsSummary {
+    uint32_t nid;                      // Owner node ID
+    uint8_t  version;                  // Node version
+    uint16_t ofs_in_node;              // Logical block offset within node
+};
+static_assert(sizeof(F2fsSummary) == 7, "F2fsSummary must be 7 bytes");
+
+struct F2fsSummaryFooter {
+    uint8_t  entry_type;               // SUM_TYPE_DATA (0) or SUM_TYPE_NODE (1)
+    uint32_t check_sum;                // F2fsCrc32 over bytes [0..4092)
+};
+static_assert(sizeof(F2fsSummaryFooter) == 5, "F2fsSummaryFooter must be 5 bytes");
+
+struct F2fsSummaryBlock {
+    F2fsSummary       entries[F2FS_BLOCKS_PER_SEGMENT]; // 512 * 7 = 3584 bytes
+    uint8_t           journal[SUM_JOURNAL_SIZE];        // 507 bytes
+    F2fsSummaryFooter footer;                           // 5 bytes
+};
+static_assert(sizeof(F2fsSummaryBlock) == 4096, "F2fsSummaryBlock must be 4096 bytes");
+
 #pragma pack(pop)
 
 // Dynamic inline layout computed per inode (honors DEF_INLINE_RESERVED_SIZE + extra_isize + inline_xattr)
@@ -306,6 +375,19 @@ struct F2fsDirEntryInfo {
     uint8_t     fileType{F2FS_FT_REG_FILE};
 };
 
+struct F2fsAllocatorStats {
+    uint64_t totalMainBlocks{0};
+    uint64_t validBlocks{0};
+    uint64_t freeBlocks{0};
+    uint32_t totalMainSegments{0};
+    uint32_t freeSegments{0};
+    uint32_t validNodes{0};
+    uint32_t validInodes{0};
+    uint32_t nextFreeNid{0};
+    uint64_t checkpointVer{0};
+    uint32_t activeCheckpointSlot{0};
+};
+
 struct F2fsScrubReport {
     uint64_t    totalBlocks{0};
     uint64_t    validBlocks{0};
@@ -318,6 +400,23 @@ struct F2fsScrubReport {
     uint64_t    errorsDetected{0};
     std::string volumeLabel;
     bool        isClean{true};
+
+    // Detailed on-disk fsck diagnostics
+    bool        sb0Valid{false};
+    bool        sb1Valid{false};
+    bool        usedBackupSb{false};
+    bool        cp0Valid{false};
+    bool        cp1Valid{false};
+    uint64_t    activeCheckpointVer{0};
+    uint32_t    activeCheckpointSlot{0};
+    uint64_t    natEntriesChecked{0};
+    uint64_t    sitBlocksVerified{0};
+    uint64_t    ssaBlocksVerified{0};
+    uint64_t    nodeBlocksVerified{0};
+    uint64_t    dataBlocksVerified{0};
+    uint64_t    metadataErrors{0};
+    uint64_t    dataErrors{0};
+    std::vector<std::string> findings;
 };
 
 } // namespace titanf2fs

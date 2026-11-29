@@ -46,9 +46,25 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    std::cout << "Superblock 0:       " << (report.sb0Valid ? "VALID" : "CORRUPTED") << "\n";
+    std::cout << "Superblock 1 (Bak): " << (report.sb1Valid ? "VALID" : "CORRUPTED") << "\n";
+    std::cout << "Checkpoint Pack 0:  " << (report.cp0Valid ? "VALID" : "CORRUPTED/TORN") << "\n";
+    std::cout << "Checkpoint Pack 1:  " << (report.cp1Valid ? "VALID" : "CORRUPTED/TORN") << "\n";
+    std::cout << "Active CP Slot:     Pack " << report.activeCheckpointSlot
+              << " (ver=" << report.activeCheckpointVer << ")\n";
+    std::cout << "SIT Blocks Checked: " << report.sitBlocksVerified << "\n";
+    std::cout << "SSA Blocks Checked: " << report.ssaBlocksVerified << "\n";
+    std::cout << "NAT Entries Live:   " << report.natEntriesChecked << "\n";
+    std::cout << "Nodes Verified:     " << report.nodeBlocksVerified << "\n";
+    std::cout << "Data Blks Verified: " << report.dataBlocksVerified << "\n";
     std::cout << "Blocks Scanned:     " << report.scannedBlocks << "\n";
     std::cout << "Inodes Scanned:     " << report.scannedInodes << "\n";
+    std::cout << "Metadata Errors:    " << report.metadataErrors << "\n";
+    std::cout << "Data Bit-Rot Errs:  " << report.dataErrors << "\n";
     std::cout << "Errors Detected:    " << report.errorsDetected << "\n";
+    for (const auto& f : report.findings) {
+        std::cout << "  [!] " << f << "\n";
+    }
 
     if (report.isClean && report.errorsDetected == 0) {
         std::cout << "[+] STATUS: VOLUME IS HEALTHY AND CONSISTENT\n";

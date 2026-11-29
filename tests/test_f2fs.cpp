@@ -13,6 +13,7 @@
 #include <fstream>
 #include <thread>
 #include <atomic>
+#include <functional>
 
 namespace fs = std::filesystem;
 
@@ -503,21 +504,602 @@ bool TestIndirectNodeAddressing() {
     return true;
 }
 
-int main() {
+static std::vector<uint8_t> MakeDeterministicPattern(size_t size, uint32_t seed) {
+    std::vector<uint8_t> buf(size);
+    uint32_t x = seed ? seed : 0x12345678U;
+    for (size_t i = 0; i < size; ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        buf[i] = static_cast<uint8_t>((x + i * 31U) & 0xFFU);
+    }
+    return buf;
+}
+
+static bool RunColdRemountSuiteOnDevice(
+    const std::string& label,
+    const std::function<std::shared_ptr<titanf2fs::IBlockDevice>(bool reopen)>& getDevice) {
+
+    const std::string noteV1 = "Initial inline F2FS note stored directly inside i_addr!";
+    const std::string noteV2 = "Overwritten inline F2FS note persisted via CoW + shadow NAT/SIT + ping-pong CP!";
+    const std::string configBody = "{\"engine\":\"TitanF2FS\",\"cow\":true,\"checkpoint\":\"pingpong\"}";
+    std::vector<uint8_t> payload100k = MakeDeterministicPattern(100352, 0xA1B2C3D4U); // 24.5 blocks (>64 KiB direct)
+    const std::vector<uint8_t> patchMiddle = MakeDeterministicPattern(5123, 0xDEADBEEFU);
+    // >923 blocks -> forces Direct Node allocation (i_nid[0])! 950 * 4096 + 777 = 3,891,977 bytes (~3.89 MiB)
+    const std::vector<uint8_t> large4mb = MakeDeterministicPattern(950ULL * 4096ULL + 777ULL, 0x55AA1337U);
+    // Sparse indirect-node chunks: block 0 + block 3000 (> 923 + 1018 + 1018 = 2959 -> forces Indirect Node i_nid[2]!)
+    const std::vector<uint8_t> sparseHead = MakeDeterministicPattern(8192, 0x11223344U);
+    const std::vector<uint8_t> sparseTail = MakeDeterministicPattern(8192, 0x99887766U);
+    constexpr uint64_t kIndirectOffset = 3000ULL * 4096ULL;
+
+    titanf2fs::F2fsAllocatorStats savedStats{};
+
+    // Phase 1: Format, populate full tree, mutate, check, and completely destroy F2fsVolume!
+    {
+        auto dev = getDevice(false);
+        TEST_ASSERT(dev && dev->isOnline(), label + ": backing IBlockDevice online");
+
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.format(dev, "ColdTestVol"), label + ": format() succeeded");
+        TEST_ASSERT(vol.CheckpointVersion() == 1, label + ": initial checkpoint_ver == 1");
+
+        // Nested directories (inline dirs!)
+        TEST_ASSERT(vol.mkdir("/alpha"), label + ": mkdir /alpha");
+        TEST_ASSERT(vol.mkdir("/alpha/beta"), label + ": mkdir /alpha/beta");
+        TEST_ASSERT(vol.mkdir("/alpha/beta/gamma"), label + ": mkdir /alpha/beta/gamma");
+        TEST_ASSERT(vol.mkdir("/archive"), label + ": mkdir /archive");
+        TEST_ASSERT(vol.mkdir("/temp_dir"), label + ": mkdir /temp_dir");
+        TEST_ASSERT(vol.mkdir("/bulk"), label + ": mkdir /bulk (for inline->multi-block dir promotion)");
+
+        // Inline files
+        TEST_ASSERT(vol.writeFileText("/alpha/note.txt", noteV1), label + ": write inline /alpha/note.txt");
+        TEST_ASSERT(vol.writeFileText("/alpha/beta/config.json", configBody), label + ": write inline config.json");
+        titanf2fs::F2fsInode noteInode{};
+        TEST_ASSERT(vol.getInode("/alpha/note.txt", noteInode) &&
+                    (noteInode.i_inline & titanf2fs::F2FS_INLINE_DATA) != 0,
+                    label + ": /alpha/note.txt stored as F2FS_INLINE_DATA");
+
+        // Multi-block >64 KiB direct file
+        TEST_ASSERT(vol.writeFile("/alpha/beta/payload_100k.bin", payload100k),
+                    label + ": write 100 KiB multi-block direct file");
+
+        // Multi-block ~3.89 MiB direct-node file (spills into i_nid[0]!)
+        TEST_ASSERT(vol.writeFile("/alpha/beta/gamma/large_4mb.bin", large4mb),
+                    label + ": write ~3.89 MiB direct-node file");
+        titanf2fs::F2fsInode largeInode{};
+        TEST_ASSERT(vol.getInode("/alpha/beta/gamma/large_4mb.bin", largeInode) &&
+                    largeInode.i_nid[0] != 0,
+                    label + ": large_4mb.bin uses direct node chain i_nid[0]");
+
+        // Multi-block sparse indirect-node file (block 3000 forces i_nid[2] -> dnode -> data!)
+        TEST_ASSERT(vol.writeFile("/alpha/indirect_12mb.bin", 0, sparseHead),
+                    label + ": write indirect file head");
+        TEST_ASSERT(vol.writeFile("/alpha/indirect_12mb.bin", kIndirectOffset, sparseTail),
+                    label + ": write indirect file block 3000 (forces Indirect Node i_nid[2])");
+        titanf2fs::F2fsInode indInode{};
+        TEST_ASSERT(vol.getInode("/alpha/indirect_12mb.bin", indInode) &&
+                    indInode.i_nid[2] != 0,
+                    label + ": indirect_12mb.bin uses indirect node chain i_nid[2]");
+
+        // Inline directory -> multi-block directory promotion (190 entries > 182 inline dentry limit)
+        for (int i = 0; i < 190; ++i) {
+            std::string p = "/bulk/item_" + std::to_string(i) + ".txt";
+            if (!vol.writeFileText(p, "bulk-" + std::to_string(i))) {
+                TEST_ASSERT(false, label + ": failed creating bulk entry " + std::to_string(i));
+            }
+        }
+        titanf2fs::F2fsInode bulkInode{};
+        TEST_ASSERT(vol.getInode("/bulk", bulkInode) &&
+                    (bulkInode.i_inline & titanf2fs::F2FS_INLINE_DENTRY) == 0 &&
+                    bulkInode.i_size >= 4096,
+                    label + ": /bulk promoted from inline directory to multi-block directory");
+
+        // Overwrite inline file & partial-overwrite middle of 100 KiB file
+        TEST_ASSERT(vol.writeFileText("/alpha/note.txt", noteV2), label + ": overwrite inline /alpha/note.txt");
+        constexpr uint64_t patchOff = 5ULL * 4096ULL + 123ULL;
+        TEST_ASSERT(vol.writeFile("/alpha/beta/payload_100k.bin", patchOff, patchMiddle),
+                    label + ": partial-overwrite 100 KiB file across block boundaries");
+        std::memcpy(payload100k.data() + patchOff, patchMiddle.data(), patchMiddle.size());
+
+        // Create & delete temporary multi-block file + empty directory
+        const std::vector<uint8_t> trashData(70000, 0xCC);
+        TEST_ASSERT(vol.writeFile("/alpha/temp_delete.bin", trashData), label + ": create temp_delete.bin");
+        const auto statsBeforeDel = vol.getAllocatorStats();
+        TEST_ASSERT(vol.deleteFile("/alpha/temp_delete.bin"), label + ": delete temp_delete.bin");
+        TEST_ASSERT(vol.removeDirectory("/temp_dir"), label + ": rmdir /temp_dir");
+        const auto statsAfterDel = vol.getAllocatorStats();
+        TEST_ASSERT(statsAfterDel.validBlocks < statsBeforeDel.validBlocks &&
+                    statsAfterDel.validInodes == statsBeforeDel.validInodes - 2U,
+                    label + ": delete/rmdir reclaimed blocks and inodes in allocator");
+
+        // Rename file across directories + rename directory across parents
+        TEST_ASSERT(vol.rename("/alpha/beta/config.json", "/archive/config_moved.json"),
+                    label + ": rename file across directories");
+        TEST_ASSERT(vol.rename("/alpha/beta/gamma", "/archive/gamma_moved"),
+                    label + ": rename directory across parents");
+
+        // Verify fsck is 100% clean before unmounting
+        titanf2fs::F2fsScrubReport preRep{};
+        TEST_ASSERT(vol.check(preRep), label + ": pre-unmount on-disk check() is 100% clean");
+        TEST_ASSERT(preRep.isClean && preRep.errorsDetected == 0, label + ": pre-unmount errorsDetected == 0");
+
+        savedStats = vol.getAllocatorStats();
+        vol.unmount();
+    }
+
+    // Phase 2: Brand-new F2fsVolume cold-remounted purely from IBlockDevice!
+    {
+        auto dev = getDevice(true);
+        TEST_ASSERT(dev && dev->isOnline(), label + ": reopen IBlockDevice for cold remount");
+
+        titanf2fs::F2fsVolume freshVol;
+        TEST_ASSERT(freshVol.mount(dev, false), label + ": cold remount succeeded");
+        TEST_ASSERT(freshVol.VolumeLabel() == "ColdTestVol", label + ": cold remount volume label preserved");
+
+        const auto remountStats = freshVol.getAllocatorStats();
+        TEST_ASSERT(remountStats.validBlocks == savedStats.validBlocks &&
+                    remountStats.freeBlocks == savedStats.freeBlocks &&
+                    remountStats.freeSegments == savedStats.freeSegments &&
+                    remountStats.validNodes == savedStats.validNodes &&
+                    remountStats.validInodes == savedStats.validInodes &&
+                    remountStats.checkpointVer == savedStats.checkpointVer,
+                    label + ": cold remount allocator counts & checkpoint_ver match 100%");
+
+        // Verify deleted & moved-from paths do NOT exist
+        TEST_ASSERT(!freshVol.exists("/alpha/temp_delete.bin"), label + ": deleted file absent after cold remount");
+        TEST_ASSERT(!freshVol.exists("/temp_dir"), label + ": removed dir absent after cold remount");
+        TEST_ASSERT(!freshVol.exists("/alpha/beta/config.json"), label + ": old renamed file path absent");
+        TEST_ASSERT(!freshVol.exists("/alpha/beta/gamma"), label + ": old renamed dir path absent");
+
+        // Verify exact bytes of overwritten inline file
+        std::vector<uint8_t> got;
+        TEST_ASSERT(freshVol.readFile("/alpha/note.txt", got) &&
+                    std::string(got.begin(), got.end()) == noteV2,
+                    label + ": inline file exact bytes verified after cold remount");
+
+        // Verify renamed inline file
+        TEST_ASSERT(freshVol.readFile("/archive/config_moved.json", got) &&
+                    std::string(got.begin(), got.end()) == configBody,
+                    label + ": renamed file exact bytes verified after cold remount");
+
+        // Verify partial-overwritten 100 KiB direct file
+        TEST_ASSERT(freshVol.readFile("/alpha/beta/payload_100k.bin", got) && got == payload100k,
+                    label + ": 100 KiB overwritten direct file exact bytes verified after cold remount");
+
+        // Verify ~3.89 MiB direct-node file inside moved directory
+        TEST_ASSERT(freshVol.readFile("/archive/gamma_moved/large_4mb.bin", got) && got == large4mb,
+                    label + ": ~3.89 MiB direct-node file in moved dir exact bytes verified");
+
+        // Verify sparse indirect-node file (head + sparse zeros + tail at block 3000)
+        TEST_ASSERT(freshVol.readFile("/alpha/indirect_12mb.bin", 0, sparseHead.size(), got) && got == sparseHead,
+                    label + ": indirect-node file head bytes verified");
+        TEST_ASSERT(freshVol.readFile("/alpha/indirect_12mb.bin", 4096ULL * 500ULL, 4096, got) &&
+                    got == std::vector<uint8_t>(4096, 0),
+                    label + ": indirect-node file sparse hole reads as zeros");
+        TEST_ASSERT(freshVol.readFile("/alpha/indirect_12mb.bin", kIndirectOffset, sparseTail.size(), got) &&
+                    got == sparseTail,
+                    label + ": indirect-node file block 3000 tail bytes verified");
+
+        // Verify all 190 promoted multi-block directory entries
+        std::vector<titanf2fs::F2fsDirEntryInfo> bulkEntries;
+        TEST_ASSERT(freshVol.listDirectory("/bulk", bulkEntries) && bulkEntries.size() == 192U,
+                    label + ": promoted /bulk directory has exact 192 entries (., .. + 190 files)");
+        TEST_ASSERT(freshVol.readFile("/bulk/item_189.txt", got) &&
+                    std::string(got.begin(), got.end()) == "bulk-189",
+                    label + ": bulk entry #189 exact bytes verified");
+
+        // Full on-disk fsck on cold-remounted volume
+        titanf2fs::F2fsScrubReport postRep{};
+        TEST_ASSERT(freshVol.check(postRep), label + ": cold-remounted on-disk check() is 100% clean");
+        TEST_ASSERT(postRep.isClean && postRep.errorsDetected == 0 &&
+                    postRep.sb0Valid && postRep.sb1Valid && postRep.cp0Valid && postRep.cp1Valid,
+                    label + ": cold-remounted fsck verified SB0/SB1, CP0/CP1, SIT, NAT, SSA, nodes, & data");
+
+        freshVol.unmount();
+    }
+
+    return true;
+}
+
+bool TestColdRemountPersistence_MemoryBlockDevice() {
+    std::cout << "\n=== TestColdRemountPersistence_MemoryBlockDevice ===\n";
+    auto memDev = std::make_shared<titanf2fs::MemoryBlockDevice>("MemDisk64M", 16384, 4096);
+    return RunColdRemountSuiteOnDevice("MemoryBlockDevice", [&](bool) { return memDev; });
+}
+
+bool TestColdRemountPersistence_FileBlockDevice() {
+    std::cout << "\n=== TestColdRemountPersistence_FileBlockDevice ===\n";
+    const std::string imgPath = "test_f2fs_cold_remount.img";
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+    bool ok = RunColdRemountSuiteOnDevice("FileBlockDevice", [&](bool reopen) {
+        if (!reopen) {
+            return std::make_shared<titanf2fs::FileBlockDevice>(
+                "FileDisk64M", imgPath, 4096, 64ULL * 1024ULL * 1024ULL,
+                /*readOnly=*/false, /*createIfMissing=*/true, /*truncateExisting=*/true);
+        }
+        return std::make_shared<titanf2fs::FileBlockDevice>(
+            "FileDisk64M_Reopen", imgPath, 4096, 0,
+            /*readOnly=*/false, /*createIfMissing=*/false, /*truncateExisting=*/false);
+    });
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+    return ok;
+}
+
+bool TestMultiSessionPersistence_3ColdRemounts() {
+    std::cout << "\n=== TestMultiSessionPersistence_3ColdRemounts ===\n";
+    const std::string imgPath = "test_f2fs_multisession.img";
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+
+    const std::vector<uint8_t> s1Blob = MakeDeterministicPattern(81920, 0x10102020U); // 80 KiB
+    const std::vector<uint8_t> s2Large = MakeDeterministicPattern(940ULL * 4096ULL, 0x30304040U); // >923 blks -> i_nid[0]
+    const std::string s1TextV1 = "Session 1 inline log entry.";
+    const std::string s1TextV2 = "Session 2 updated inline log entry (persisted cleanly across remounts).";
+    const std::string s3Text = "Session 3 final marker after truncate & rename.";
+
+    uint64_t ver1 = 0, ver2 = 0, ver3 = 0;
+
+    // Session 1: Format + initial write
+    {
+        auto dev = std::make_shared<titanf2fs::FileBlockDevice>(
+            "MS_S1", imgPath, 4096, 64ULL * 1024ULL * 1024ULL, false, true, true);
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.format(dev, "MultiSession"), "S1: format succeeded");
+        TEST_ASSERT(vol.mkdir("/sessions"), "S1: mkdir /sessions");
+        TEST_ASSERT(vol.writeFileText("/sessions/log.txt", s1TextV1), "S1: write /sessions/log.txt");
+        TEST_ASSERT(vol.writeFile("/sessions/s1_blob.bin", s1Blob), "S1: write 80 KiB /sessions/s1_blob.bin");
+        ver1 = vol.CheckpointVersion();
+        TEST_ASSERT(ver1 > 1, "S1: checkpoint_ver advanced past 1");
+        titanf2fs::F2fsScrubReport rep{};
+        TEST_ASSERT(vol.check(rep), "S1: check() clean");
+        vol.unmount();
+        dev->close();
+    }
+
+    // Session 2 (Cold Remount #1): Verify S1, mutate, add 4 MiB direct-node file
+    {
+        auto dev = std::make_shared<titanf2fs::FileBlockDevice>("MS_S2", imgPath, 4096, 0, false, false, false);
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.mount(dev, false), "S2 (Cold Remount #1): mount succeeded");
+        TEST_ASSERT(vol.CheckpointVersion() == ver1, "S2: checkpoint_ver matches S1");
+
+        std::vector<uint8_t> got;
+        TEST_ASSERT(vol.readFile("/sessions/log.txt", got) &&
+                    std::string(got.begin(), got.end()) == s1TextV1, "S2: verified S1 log.txt");
+        TEST_ASSERT(vol.readFile("/sessions/s1_blob.bin", got) && got == s1Blob, "S2: verified S1 s1_blob.bin");
+
+        TEST_ASSERT(vol.writeFileText("/sessions/log.txt", s1TextV2), "S2: overwrite log.txt");
+        TEST_ASSERT(vol.mkdir("/sessions/sub2"), "S2: mkdir /sessions/sub2");
+        TEST_ASSERT(vol.writeFile("/sessions/s2_large.bin", s2Large), "S2: write ~3.85 MiB direct-node file");
+
+        ver2 = vol.CheckpointVersion();
+        TEST_ASSERT(ver2 > ver1, "S2: checkpoint_ver monotonically increased over S1");
+        titanf2fs::F2fsScrubReport rep{};
+        TEST_ASSERT(vol.check(rep), "S2: check() clean");
+        vol.unmount();
+        dev->close();
+    }
+
+    // Session 3 (Cold Remount #2): Verify S2, rename, truncate direct-node file (pruning i_nid[0]!), add S3 file
+    {
+        auto dev = std::make_shared<titanf2fs::FileBlockDevice>("MS_S3", imgPath, 4096, 0, false, false, false);
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.mount(dev, false), "S3 (Cold Remount #2): mount succeeded");
+        TEST_ASSERT(vol.CheckpointVersion() == ver2, "S3: checkpoint_ver matches S2");
+
+        std::vector<uint8_t> got;
+        TEST_ASSERT(vol.readFile("/sessions/s2_large.bin", got) && got == s2Large, "S3: verified S2 large file");
+
+        TEST_ASSERT(vol.rename("/sessions/s1_blob.bin", "/sessions/sub2/s1_moved.bin"), "S3: rename s1_blob.bin");
+        TEST_ASSERT(vol.truncate("/sessions/s2_large.bin", 70000), "S3: truncate ~3.85 MiB file down to 70000 B");
+        TEST_ASSERT(vol.writeFileText("/sessions/s3_final.txt", s3Text), "S3: write s3_final.txt");
+
+        titanf2fs::F2fsInode truncInode{};
+        TEST_ASSERT(vol.getInode("/sessions/s2_large.bin", truncInode) &&
+                    truncInode.i_size == 70000 && truncInode.i_nid[0] == 0,
+                    "S3: truncate pruned & freed empty direct node i_nid[0]");
+
+        ver3 = vol.CheckpointVersion();
+        TEST_ASSERT(ver3 > ver2, "S3: checkpoint_ver monotonically increased over S2");
+        titanf2fs::F2fsScrubReport rep{};
+        TEST_ASSERT(vol.check(rep), "S3: check() clean");
+        vol.unmount();
+        dev->close();
+    }
+
+    // Cold Remount #3 (Final Read-Only Audit): Verify all 3 sessions' cumulative state & clean fsck!
+    {
+        auto dev = std::make_shared<titanf2fs::FileBlockDevice>("MS_Audit", imgPath, 4096, 0, true, false, false);
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.mount(dev, true), "Cold Remount #3: read-only audit mount succeeded");
+        TEST_ASSERT(vol.CheckpointVersion() == ver3 && ver1 < ver2 && ver2 < ver3,
+                    "Cold Remount #3: checkpoint_ver strictly monotonic across all 3 sessions");
+        TEST_ASSERT(!vol.exists("/sessions/s1_blob.bin"), "Cold Remount #3: old pre-rename path absent");
+
+        std::vector<uint8_t> got;
+        TEST_ASSERT(vol.readFile("/sessions/log.txt", got) &&
+                    std::string(got.begin(), got.end()) == s1TextV2, "Cold Remount #3: log.txt exact bytes");
+        TEST_ASSERT(vol.readFile("/sessions/sub2/s1_moved.bin", got) && got == s1Blob,
+                    "Cold Remount #3: moved s1_blob.bin exact bytes");
+        TEST_ASSERT(vol.readFile("/sessions/s2_large.bin", got) && got.size() == 70000 &&
+                    std::equal(got.begin(), got.end(), s2Large.begin()),
+                    "Cold Remount #3: truncated s2_large.bin exact 70000 bytes");
+        TEST_ASSERT(vol.readFile("/sessions/s3_final.txt", got) &&
+                    std::string(got.begin(), got.end()) == s3Text, "Cold Remount #3: s3_final.txt exact bytes");
+
+        titanf2fs::F2fsScrubReport rep{};
+        TEST_ASSERT(vol.check(rep) && rep.isClean && rep.errorsDetected == 0,
+                    "Cold Remount #3: full on-disk fsck 100% clean after 3 cold remounts");
+        vol.unmount();
+        dev->close();
+    }
+
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+    return true;
+}
+
+bool TestDualCheckpointRollback_Sb1Fallback_And_BitRotFsck() {
+    std::cout << "\n=== TestDualCheckpointRollback_Sb1Fallback_And_BitRotFsck ===\n";
+    const std::string imgPath = "test_f2fs_recovery_fsck.img";
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+
+    const std::vector<uint8_t> committedBlob = MakeDeterministicPattern(73728, 0xCAFEBABEU); // 72 KiB (18 blocks)
+    const std::string notesK = "Committed safely at checkpoint version K.";
+    const std::string notesK1 = "Modified at checkpoint version K+1 (should roll back if K+1 is torn!).";
+    const std::vector<uint8_t> blobK1 = MakeDeterministicPattern(65536, 0xBAD0F00DU);
+
+    auto dev = std::make_shared<titanf2fs::FileBlockDevice>(
+        "RecoveryDisk", imgPath, 4096, 64ULL * 1024ULL * 1024ULL, false, true, true);
+    TEST_ASSERT(dev->isOnline(), "Recovery FileBlockDevice online");
+
+    uint64_t verK = 0;
+    uint32_t slotK = 0;
+    uint64_t verK1 = 0;
+    uint32_t slotK1 = 0;
+    uint32_t cpBlkAddr = 512;
+    uint32_t blksPerSeg = 512;
+    uint32_t committedIno = 0;
+    uint32_t committedDataBlk5 = 0;
+    uint32_t committedNodeBlk = 0;
+
+    {
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.format(dev, "RecoveryVol"), "Format recovery volume succeeded");
+        TEST_ASSERT(vol.mkdir("/vault"), "mkdir /vault");
+        TEST_ASSERT(vol.writeFile("/vault/committed_k.bin", committedBlob), "write 72 KiB committed_k.bin");
+        TEST_ASSERT(vol.writeFileText("/vault/notes.txt", notesK), "write notes.txt at version K");
+
+        verK = vol.CheckpointVersion();
+        slotK = vol.ActiveCheckpointSlot();
+        cpBlkAddr = vol.SuperBlock().cp_blkaddr;
+        blksPerSeg = 1U << vol.SuperBlock().log_blocks_per_seg;
+
+        titanf2fs::F2fsScrubReport cleanRep{};
+        TEST_ASSERT(vol.check(cleanRep), "Baseline check() at version K is 100% clean");
+
+        // Advance by 1 ping-pong checkpoint commit (ver K+1 in opposite slot!)
+        TEST_ASSERT(vol.writeFileText("/vault/notes.txt", notesK1), "overwrite notes.txt at version K+1");
+        verK1 = vol.CheckpointVersion();
+        slotK1 = vol.ActiveCheckpointSlot();
+        TEST_ASSERT(verK1 == verK + 1ULL && slotK1 != slotK,
+                    "Dual-CP ping-pong advanced checkpoint_ver by 1 into opposite CP pack slot");
+        vol.unmount();
+    }
+
+    // PART A: Corrupt the newest active CP Pack (slotK1) on raw disk -> cold remount MUST roll back to verK!
+    {
+        const uint32_t activePackStart = cpBlkAddr + slotK1 * blksPerSeg;
+        std::vector<uint8_t> tornHdr(4096, 0);
+        TEST_ASSERT(dev->readBlock(activePackStart, tornHdr.data()), "Read active CP pack header");
+        tornHdr[16] ^= 0xFFU; // Corrupt active CP header -> invalid CRC32!
+        TEST_ASSERT(dev->writeBlock(activePackStart, tornHdr.data()), "Inject corruption into active CP pack");
+        TEST_ASSERT(dev->flush(), "Flush corrupted CP pack");
+
+        titanf2fs::F2fsVolume rollbackVol;
+        TEST_ASSERT(rollbackVol.mount(dev, false),
+                    "Cold remount MUST survive corrupted newest CP pack via prior valid CP pack");
+        TEST_ASSERT(rollbackVol.CheckpointVersion() == verK && rollbackVol.ActiveCheckpointSlot() == slotK,
+                    "Rolled-back volume landed cleanly on prior checkpoint version K");
+
+        std::vector<uint8_t> got;
+        TEST_ASSERT(rollbackVol.readFile("/vault/notes.txt", got) &&
+                    std::string(got.begin(), got.end()) == notesK,
+                    "Rolled-back /vault/notes.txt matches EXACT version K payload (K+1 rolled back!)");
+        TEST_ASSERT(rollbackVol.readFile("/vault/committed_k.bin", got) && got == committedBlob,
+                    "Rolled-back 72 KiB /vault/committed_k.bin is 100% intact");
+
+        // fsck MUST report the damaged inactive CP pack, and repair() MUST heal it!
+        titanf2fs::F2fsScrubReport tornRep{};
+        TEST_ASSERT(!rollbackVol.check(tornRep) && tornRep.metadataErrors >= 1 && tornRep.dataErrors == 0 &&
+                    ((slotK1 == 0 && !tornRep.cp0Valid && tornRep.cp1Valid) ||
+                     (slotK1 == 1 && tornRep.cp0Valid && !tornRep.cp1Valid)),
+                    "check() flagged damaged CP pack while verifying all data intact");
+
+        titanf2fs::F2fsScrubReport healRep{};
+        TEST_ASSERT(rollbackVol.repair(healRep) && healRep.isClean && healRep.cp0Valid && healRep.cp1Valid,
+                    "repair() healed damaged CP pack slot to 100% clean state");
+
+        // Locate physical blocks of /vault/committed_k.bin for bit-rot tests
+        TEST_ASSERT(rollbackVol.ResolvePath("/vault/committed_k.bin", committedIno), "Resolve committed_k.bin ino");
+        TEST_ASSERT(rollbackVol.ResolveNodeBlock(committedIno, committedNodeBlk), "Resolve committed_k.bin node blk");
+        titanf2fs::F2fsInode in{};
+        TEST_ASSERT(rollbackVol.ReadInode(committedIno, in), "Read committed_k.bin inode");
+        TEST_ASSERT(rollbackVol.ResolveDataBlock(in, 5, committedDataBlk5), "Resolve data block 5");
+
+        // PART A2: Also test rollback of a newly created 64 KiB file via torn footer mismatch (hdr ver != ftr ver)!
+        const uint64_t verM = rollbackVol.CheckpointVersion();
+        const uint32_t slotM = rollbackVol.ActiveCheckpointSlot();
+        TEST_ASSERT(rollbackVol.writeFile("/vault/uncommitted_m1.bin", blobK1), "write 64 KiB file at version M+1");
+        const uint64_t verM1 = rollbackVol.CheckpointVersion();
+        const uint32_t slotM1 = rollbackVol.ActiveCheckpointSlot();
+        TEST_ASSERT(verM1 == verM + 1ULL && slotM1 != slotM, "M+1 committed into alternate CP pack");
+        rollbackVol.unmount();
+
+        // Simulate torn write on M+1 by zeroing its FOOTER block (leaving header intact at M+1!)
+        const uint32_t m1FooterBlk = cpBlkAddr + slotM1 * blksPerSeg + 5U;
+        std::vector<uint8_t> zeroBlk(4096, 0);
+        TEST_ASSERT(dev->writeBlock(m1FooterBlk, zeroBlk.data()) && dev->flush(),
+                    "Simulate torn CP pack write by wiping M+1 footer block");
+
+        titanf2fs::F2fsVolume rollbackVol2;
+        TEST_ASSERT(rollbackVol2.mount(dev, false), "Cold remount rolls back torn M+1 footer to intact M");
+        TEST_ASSERT(rollbackVol2.CheckpointVersion() == verM && rollbackVol2.ActiveCheckpointSlot() == slotM,
+                    "Torn-footer rollback landed exactly on checkpoint version M");
+        TEST_ASSERT(!rollbackVol2.exists("/vault/uncommitted_m1.bin"),
+                    "Uncommitted 64 KiB file from torn M+1 is completely rolled back");
+        titanf2fs::F2fsScrubReport healRep2{};
+        TEST_ASSERT(rollbackVol2.repair(healRep2) && healRep2.isClean,
+                    "repair() healed torn M+1 CP pack slot cleanly");
+        rollbackVol2.unmount();
+    }
+
+    // PART B: Corrupt Primary Superblock SB0 (@ 1024 B) -> cold remount MUST recover via Backup SB1 (@ 5120 B)!
+    {
+        std::vector<uint8_t> badSb(sizeof(titanf2fs::F2fsSuperBlock), 0xA5);
+        TEST_ASSERT(dev->writeBytes(titanf2fs::F2FS_SUPER_OFFSET, badSb.size(), badSb.data()),
+                    "Overwrite SB0 (@ 1024 B) with garbage");
+        TEST_ASSERT(dev->flush(), "Flush corrupted SB0");
+
+        titanf2fs::F2fsVolume sbFallbackVol;
+        TEST_ASSERT(sbFallbackVol.mount(dev, false), "Cold remount MUST recover via backup SB1 (@ 5120 B)");
+        TEST_ASSERT(sbFallbackVol.UsedBackupSuperBlock(), "Mount reports UsedBackupSuperBlock() == true");
+
+        std::vector<uint8_t> got;
+        TEST_ASSERT(sbFallbackVol.readFile("/vault/committed_k.bin", got) && got == committedBlob,
+                    "72 KiB file fully readable after SB0 -> SB1 fallback");
+
+        titanf2fs::F2fsScrubReport sbRep{};
+        TEST_ASSERT(!sbFallbackVol.check(sbRep) && !sbRep.sb0Valid && sbRep.sb1Valid && sbRep.usedBackupSb,
+                    "check() reports SB0 invalid & SB1 valid fallback");
+
+        titanf2fs::F2fsScrubReport healSbRep{};
+        TEST_ASSERT(sbFallbackVol.repair(healSbRep) && healSbRep.sb0Valid && healSbRep.sb1Valid && healSbRep.isClean,
+                    "repair() restored SB0 from backup SB1 cleanly");
+        sbFallbackVol.unmount();
+    }
+
+    // PART C: Raw-disk 1-bit DATA bit-rot detection via check()/fsck()!
+    {
+        std::vector<uint8_t> rawData(4096, 0);
+        TEST_ASSERT(dev->readBlock(committedDataBlk5, rawData.data()), "Read raw data block 5");
+        rawData[1337] ^= 0x01U; // Flip 1 single bit on raw disk!
+        TEST_ASSERT(dev->writeBlock(committedDataBlk5, rawData.data()) && dev->flush(),
+                    "Inject 1-bit raw-disk data bit-rot");
+
+        titanf2fs::F2fsScrubReport rotRep{};
+        TEST_ASSERT(!titanf2fs::F2fsVolume::checkDevice(dev, rotRep),
+                    "fsck MUST fail on 1-bit raw-disk file data bit-rot");
+        TEST_ASSERT(!rotRep.isClean && rotRep.dataErrors >= 1 && rotRep.errorsDetected >= 1,
+                    "fsck reported dataErrors >= 1 for 1-bit raw-disk data corruption");
+
+        // Restore the 1 flipped bit -> fsck MUST return 100% clean!
+        rawData[1337] ^= 0x01U;
+        TEST_ASSERT(dev->writeBlock(committedDataBlk5, rawData.data()) && dev->flush(), "Restore data bit");
+        titanf2fs::F2fsScrubReport restoredRep{};
+        TEST_ASSERT(titanf2fs::F2fsVolume::checkDevice(dev, restoredRep) && restoredRep.isClean,
+                    "fsck returns 100% clean after restoring data bit");
+    }
+
+    // PART D: Raw-disk 1-bit METADATA (Node block, SIT block, & SSA block) bit-rot detection via check()/fsck()!
+    {
+        // D1. Node block 1-bit flip
+        std::vector<uint8_t> rawNode(4096, 0);
+        TEST_ASSERT(dev->readBlock(committedNodeBlk, rawNode.data()), "Read raw node block");
+        rawNode[64] ^= 0x04U;
+        TEST_ASSERT(dev->writeBlock(committedNodeBlk, rawNode.data()) && dev->flush(), "Inject 1-bit node rot");
+        titanf2fs::F2fsScrubReport nodeRotRep{};
+        TEST_ASSERT(!titanf2fs::F2fsVolume::checkDevice(dev, nodeRotRep) && nodeRotRep.metadataErrors >= 1,
+                    "fsck detected 1-bit raw-disk node block CRC32 bit-rot");
+        rawNode[64] ^= 0x04U;
+        TEST_ASSERT(dev->writeBlock(committedNodeBlk, rawNode.data()) && dev->flush(), "Restore node bit");
+
+        // D2. Active SIT block 1-bit flip
+        uint32_t activeSitBlk = 0;
+        uint32_t ssaBlk0 = 0;
+        {
+            titanf2fs::F2fsVolume probe;
+            TEST_ASSERT(probe.mount(dev, true), "Mount probe for SIT/SSA addresses");
+            activeSitBlk = probe.CalculateSitBlockAddr(0);
+            ssaBlk0 = probe.SuperBlock().ssa_blkaddr;
+            probe.unmount();
+        }
+        std::vector<uint8_t> rawSit(4096, 0);
+        TEST_ASSERT(dev->readBlock(activeSitBlk, rawSit.data()), "Read raw active SIT block");
+        rawSit[10] ^= 0x01U; // Flip 1 bit in SIT valid_map
+        TEST_ASSERT(dev->writeBlock(activeSitBlk, rawSit.data()) && dev->flush(), "Inject 1-bit SIT rot");
+        titanf2fs::F2fsScrubReport sitRotRep{};
+        TEST_ASSERT(!titanf2fs::F2fsVolume::checkDevice(dev, sitRotRep) && sitRotRep.metadataErrors >= 1,
+                    "fsck detected 1-bit raw-disk SIT bitmap corruption");
+        rawSit[10] ^= 0x01U;
+        TEST_ASSERT(dev->writeBlock(activeSitBlk, rawSit.data()) && dev->flush(), "Restore SIT bit");
+
+        // D3. Active SSA block 1-bit flip
+        std::vector<uint8_t> rawSsa(4096, 0);
+        TEST_ASSERT(dev->readBlock(ssaBlk0, rawSsa.data()), "Read raw SSA block 0");
+        rawSsa[2] ^= 0x80U;
+        TEST_ASSERT(dev->writeBlock(ssaBlk0, rawSsa.data()) && dev->flush(), "Inject 1-bit SSA rot");
+        titanf2fs::F2fsScrubReport ssaRotRep{};
+        TEST_ASSERT(!titanf2fs::F2fsVolume::checkDevice(dev, ssaRotRep) && ssaRotRep.metadataErrors >= 1,
+                    "fsck detected 1-bit raw-disk SSA CRC32 bit-rot");
+        rawSsa[2] ^= 0x80U;
+        TEST_ASSERT(dev->writeBlock(ssaBlk0, rawSsa.data()) && dev->flush(), "Restore SSA bit");
+
+        titanf2fs::F2fsScrubReport finalClean{};
+        TEST_ASSERT(titanf2fs::F2fsVolume::checkDevice(dev, finalClean) && finalClean.isClean &&
+                    finalClean.errorsDetected == 0,
+                    "Final post-recovery fsck confirms 100% healthy volume");
+    }
+
+    dev->close();
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+    return true;
+}
+
+int main(int argc, char* argv[]) {
     std::cout << "=================================================\n";
     std::cout << "        TitanF2FS Core Unit Test Battery         \n";
     std::cout << "=================================================\n";
 
-    if (!TestCrc32c()) return 1;
-    if (!TestCompressionAndBounds()) return 1;
-    if (!TestWinFspAbi()) return 1;
-    if (!TestF2fsFormatAndMount()) return 1;
-    if (!TestInlineDentryAndInlineDataWithExtraAttr()) return 1;
-    if (!TestNatBitmapMsbCompactJournalAndTornCheckpoint()) return 1;
-    if (!TestIndirectNodeAddressing()) return 1;
+    struct TestCase {
+        const char* name;
+        bool (*fn)();
+    };
+
+    const TestCase tests[] = {
+        {"Crc32c",                                       TestCrc32c},
+        {"CompressionAndBounds",                         TestCompressionAndBounds},
+        {"WinFspAbi",                                    TestWinFspAbi},
+        {"F2fsFormatAndMount",                           TestF2fsFormatAndMount},
+        {"InlineDentryAndInlineDataWithExtraAttr",       TestInlineDentryAndInlineDataWithExtraAttr},
+        {"NatBitmapMsbCompactJournalAndTornCheckpoint",  TestNatBitmapMsbCompactJournalAndTornCheckpoint},
+        {"IndirectNodeAddressing",                       TestIndirectNodeAddressing},
+        {"ColdRemount_MemoryBlockDevice",                TestColdRemountPersistence_MemoryBlockDevice},
+        {"ColdRemount_FileBlockDevice",                  TestColdRemountPersistence_FileBlockDevice},
+        {"MultiSession_3ColdRemounts",                   TestMultiSessionPersistence_3ColdRemounts},
+        {"DualCpRollback_Sb1Fallback_BitRotFsck",        TestDualCheckpointRollback_Sb1Fallback_And_BitRotFsck},
+    };
+
+    std::string filter;
+    if (argc >= 3 && std::string(argv[1]) == "--test") {
+        filter = argv[2];
+    }
+
+    int ran = 0;
+    for (const auto& t : tests) {
+        if (!filter.empty() && filter != t.name) continue;
+        ++ran;
+        if (!t.fn()) {
+            std::cerr << "[-] TEST FAILED: " << t.name << "\n";
+            return 1;
+        }
+    }
+
+    if (ran == 0) {
+        std::cerr << "[-] Unknown test filter: " << filter << "\n";
+        return 1;
+    }
 
     std::cout << "\n-------------------------------------------------\n";
-    std::cout << " ALL UNIT TESTS COMPLETED SUCCESSFULLY (0 ERRORS)\n";
+    std::cout << " ALL " << ran << " UNIT TEST SUITE(S) COMPLETED SUCCESSFULLY (0 ERRORS)\n";
     std::cout << "-------------------------------------------------\n";
     return 0;
 }

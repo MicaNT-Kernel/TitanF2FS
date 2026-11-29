@@ -36,6 +36,7 @@
 
 namespace fs = std::filesystem;
 
+#ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "gdiplus.lib")
@@ -44,6 +45,7 @@ namespace fs = std::filesystem;
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
+#endif
 
 namespace {
 
@@ -194,7 +196,8 @@ void RunInstallationWorker() {
             if (ExtractEmbeddedFile(ef, msiDest)) {
                 UpdateStatus(L"Configuring WinFsp user-mode driver...", 75);
                 std::wstring cmd = L"msiexec.exe /i \"" + msiDest + L"\" /qn /norestart";
-                STARTUPINFOW si{sizeof(si)};
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
                 PROCESS_INFORMATION pi{};
                 if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
                     WaitForSingleObject(pi.hProcess, 60000);
@@ -211,7 +214,8 @@ void RunInstallationWorker() {
     UpdateStatus(L"Registering TitanF2FS Windows NT service...", 85);
     std::wstring svcPath = targetDir + L"\\titanf2fs_svc.exe";
     std::wstring svcCmd = L"\"" + svcPath + L"\" --install";
-    STARTUPINFOW si{sizeof(si)};
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(nullptr, svcCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         WaitForSingleObject(pi.hProcess, 5000);
