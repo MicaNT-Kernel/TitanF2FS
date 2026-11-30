@@ -44,6 +44,9 @@ constexpr uint32_t SUM_JOURNAL_SIZE          = 507U;
 constexpr uint32_t NAT_ENTRY_PER_BLOCK       = 455U;   // 4096 / 9 = 455
 constexpr uint32_t NAT_JOURNAL_ENTRY_SIZE    = 13U;    // 4-byte nid + 9-byte F2fsNatEntry
 constexpr uint32_t NAT_JOURNAL_ENTRIES       = (SUM_JOURNAL_SIZE - 2U) / NAT_JOURNAL_ENTRY_SIZE; // 38
+constexpr uint32_t SIT_JOURNAL_ENTRY_SIZE    = 78U;    // 4-byte segno + 74-byte F2fsSitEntry
+constexpr uint32_t SIT_JOURNAL_ENTRIES       = (SUM_JOURNAL_SIZE - 2U) / SIT_JOURNAL_ENTRY_SIZE; // 6
+constexpr uint32_t NULL_SEGNO                = 0xFFFFFFFFU;
 constexpr uint8_t  SUM_TYPE_DATA             = 0U;
 constexpr uint8_t  SUM_TYPE_NODE             = 1U;
 
@@ -220,15 +223,19 @@ static_assert(sizeof(F2fsInlineDentry) == 3488, "F2fsInlineDentry default size m
 
 // ============================================================================
 // Node Footer (struct node_footer) - 24 bytes at end of each 4KB f2fs_node
+// Canonical Linux F2FS on-disk layout: nid, ino, flag, cp_ver (64-bit), next_blkaddr
 // ============================================================================
 struct F2fsNodeFooter {
-    uint32_t nid;                      // Node ID
-    uint32_t ino;                      // Inode number of file
-    uint32_t cp_ver;                   // Checkpoint version
-    uint32_t next_blkaddr;             // Next block address
-    uint32_t flag;                     // Node flags
-    uint32_t padding;                  // 64-bit alignment padding
+    uint32_t nid;                      // 0x00: Node ID
+    uint32_t ino;                      // 0x04: Inode number of file
+    uint32_t flag;                     // 0x08: Node flags (bit 31 = F2FS_NODE_FLAG_CHKSUM)
+    uint64_t cp_ver;                   // 0x0C: 64-bit Checkpoint version
+    uint32_t next_blkaddr;             // 0x14: Next block address (or node CRC32 when F2FS_NODE_FLAG_CHKSUM set)
 };
+static_assert(sizeof(F2fsNodeFooter) == 24, "F2fsNodeFooter must be exactly 24 bytes");
+static_assert(offsetof(F2fsNodeFooter, flag) == 8, "F2fsNodeFooter::flag offset check");
+static_assert(offsetof(F2fsNodeFooter, cp_ver) == 12, "F2fsNodeFooter::cp_ver offset check");
+static_assert(offsetof(F2fsNodeFooter, next_blkaddr) == 20, "F2fsNodeFooter::next_blkaddr offset check");
 
 // ============================================================================
 // F2FS Inode (struct f2fs_inode) - 4072 bytes

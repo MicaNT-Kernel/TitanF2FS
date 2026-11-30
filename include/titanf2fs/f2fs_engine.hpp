@@ -227,6 +227,10 @@ public:
         cp.rsvd_segment_count = rsvdSegments;
         cp.overprov_segment_count = overprovSegments;
         cp.free_segment_count = freeSegments;
+        for (int i = 0; i < 8; ++i) {
+            cp.cur_node_segno[i] = NULL_SEGNO;
+            cp.cur_data_segno[i] = NULL_SEGNO;
+        }
         cp.cur_node_segno[0] = 0;
         cp.cur_node_blkoff[0] = 1;
         cp.cur_data_segno[0] = 1;
@@ -645,7 +649,9 @@ public:
         if (cp0Ok != cp1Ok) {
             const uint32_t srcBase = cp0Ok ? sb_.cp_blkaddr : (sb_.cp_blkaddr + blksPerSeg);
             const uint32_t dstBase = cp0Ok ? (sb_.cp_blkaddr + blksPerSeg) : sb_.cp_blkaddr;
-            const uint32_t totalPackBlks = cp0Ok ? cp0.cp_pack_total_block_count : cp1.cp_pack_total_block_count;
+            const uint32_t cp0Blks = cp0.cp_pack_total_block_count;
+            const uint32_t cp1Blks = cp1.cp_pack_total_block_count;
+            const uint32_t totalPackBlks = cp0Ok ? cp0Blks : cp1Blks;
             std::vector<uint8_t> blkBuf(blockSize_, 0);
             for (uint32_t i = 0; i < totalPackBlks; ++i) {
                 if (!ReadBlockLocked(srcBase + i, blkBuf.data())) return false;
@@ -721,6 +727,28 @@ private:
         return segType >= CURSEG_HOT_NODE;
     }
 
+    static bool IsActiveCurseg(const F2fsCheckpoint& cp, uint32_t segno) noexcept {
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t ns = cp.cur_node_segno[i];
+            const uint32_t ds = cp.cur_data_segno[i];
+            if (ns == segno || ds == segno) return true;
+        }
+        return false;
+    }
+
+    static uint32_t CountFreeSegments(const std::vector<F2fsSitEntry>& sit,
+                                      const F2fsCheckpoint& cp,
+                                      uint32_t mainSegs) noexcept {
+        uint32_t freeSegs = 0;
+        const uint32_t n = std::min<uint32_t>(mainSegs, static_cast<uint32_t>(sit.size()));
+        for (uint32_t s = 0; s < n; ++s) {
+            if (PopcountBitmap(sit[s].valid_map, SIT_VBLOCK_MAP_SIZE) == 0 && !IsActiveCurseg(cp, s)) {
+                freeSegs++;
+            }
+        }
+        return freeSegs;
+    }
+
     // ========================================================================
     // Checksum & Filename Hash Helpers
     // ========================================================================
@@ -740,19 +768,22 @@ private:
 
     static void StampNodeChecksum(F2fsNode& node) noexcept {
         node.footer.flag |= F2FS_NODE_FLAG_CHKSUM;
-        const size_t len = offsetof(F2fsNode, footer) + offsetof(F2fsNodeFooter, padding);
-        node.footer.padding = F2fsCrc32::Calculate(
+        const size_t len = offsetof(F2fsNode, footer) + offsetof(F2fsNodeFooter, next_blkaddr);
+        const uint32_t nid = node.footer.nid;
+        node.footer.next_blkaddr = F2fsCrc32::Calculate(
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&node), len),
-            F2FS_SUPER_MAGIC ^ node.footer.nid);
+            F2FS_SUPER_MAGIC ^ nid);
     }
 
     static bool VerifyNodeChecksum(const F2fsNode& node) noexcept {
         if ((node.footer.flag & F2FS_NODE_FLAG_CHKSUM) == 0U) return true;
-        const size_t len = offsetof(F2fsNode, footer) + offsetof(F2fsNodeFooter, padding);
+        const size_t len = offsetof(F2fsNode, footer) + offsetof(F2fsNodeFooter, next_blkaddr);
+        const uint32_t nid = node.footer.nid;
         const uint32_t calc = F2fsCrc32::Calculate(
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&node), len),
-            F2FS_SUPER_MAGIC ^ node.footer.nid);
-        return calc == node.footer.padding;
+            F2FS_SUPER_MAGIC ^ nid);
+        const uint32_t stored = node.footer.next_blkaddr;
+        return calc == stored;
     }
 
     static void StampSummaryChecksum(F2fsSummaryBlock& ssa) noexcept {
@@ -877,6 +908,7 @@ private:
         natBitmap_.clear();
         sitBitmap_.clear();
         natJournalCache_.clear();
+        sitJournalCache_.clear();
         committedSit_.clear();
         workingSit_.clear();
         pendingNatEntries_.clear();
@@ -1151,6 +1183,59 @@ private:
         }
     }
 
+    void ParseSitJournalRegion(const uint8_t* region, size_t regionSize, uint32_t mainSegs,
+                               std::unordered_map<uint32_t, F2fsSitEntry>& outJournal) const {
+        if (regionSize < sizeof(uint16_t)) return;
+        uint16_t nSits = 0;
+        std::memcpy(&nSits, region, sizeof(nSits));
+        if (nSits == 0 || nSits > SIT_JOURNAL_ENTRIES) return;
+
+        const uint8_t* pEntries = region + sizeof(uint16_t);
+        for (uint16_t j = 0; j < nSits; ++j) {
+            const size_t entryEnd = sizeof(uint16_t) + static_cast<size_t>(j + 1U) * SIT_JOURNAL_ENTRY_SIZE;
+            if (entryEnd > regionSize) break;
+            uint32_t segno = 0;
+            F2fsSitEntry se{};
+            std::memcpy(&segno, pEntries + static_cast<size_t>(j) * SIT_JOURNAL_ENTRY_SIZE, sizeof(segno));
+            std::memcpy(&se, pEntries + static_cast<size_t>(j) * SIT_JOURNAL_ENTRY_SIZE + sizeof(segno), sizeof(se));
+            if (segno < mainSegs) {
+                outJournal[segno] = se;
+            }
+        }
+    }
+
+    void LoadSitJournalFromCpLocked(const F2fsSuperBlock& sb, const F2fsCheckpoint& cp, uint32_t cpBlkAddr,
+                                    std::unordered_map<uint32_t, F2fsSitEntry>& outJournal) {
+        outJournal.clear();
+        const uint32_t bs = 1U << sb.log_blocksize;
+        if (bs != F2FS_BLKSIZE) return;
+
+        const uint32_t blksPerSeg = 1U << sb.log_blocks_per_seg;
+        if (cp.cp_pack_total_block_count < 2U || cp.cp_pack_total_block_count > blksPerSeg) return;
+
+        const uint32_t startSum = cp.cp_pack_start_sum;
+        const uint32_t endSum = cp.cp_pack_total_block_count - 1U;
+        if (startSum == 0 || startSum >= endSum) return;
+
+        std::vector<uint8_t> blockBuf(bs, 0);
+        if (cp.ckpt_flags & CP_COMPACT_SUM_FLAG) {
+            const uint32_t firstSumBlk = cpBlkAddr + startSum;
+            if (!ReadBytesLocked(static_cast<uint64_t>(firstSumBlk) * bs, bs, blockBuf.data())) return;
+            ParseSitJournalRegion(blockBuf.data() + SUM_JOURNAL_SIZE, SUM_JOURNAL_SIZE,
+                                  sb.segment_count_main, outJournal);
+        } else {
+            if (startSum + 2U >= endSum) return;
+            const uint32_t coldSumBlk = cpBlkAddr + startSum + 2U;
+            if (!ReadBytesLocked(static_cast<uint64_t>(coldSumBlk) * bs, bs, blockBuf.data())) return;
+            constexpr size_t journalOffset = 3584U;
+            constexpr size_t footerOffset = F2FS_BLKSIZE - 5U;
+            if (blockBuf[footerOffset] == SUM_TYPE_DATA) {
+                ParseSitJournalRegion(blockBuf.data() + journalOffset, footerOffset - journalOffset,
+                                      sb.segment_count_main, outJournal);
+            }
+        }
+    }
+
     bool LoadSitTableFromDiskLocked(const F2fsSuperBlock& sb, const std::vector<uint8_t>& sitBitmap,
                                     std::vector<F2fsSitEntry>& outSit) {
         outSit.assign(sb.segment_count_main, F2fsSitEntry{});
@@ -1200,7 +1285,8 @@ private:
 
         blockSize_ = 1U << sb_.log_blocksize;
         totalBlocks_ = sb_.block_count;
-        rootIno_ = (sb_.root_ino != 0) ? sb_.root_ino : F2FS_ROOT_INO;
+        const uint32_t sbRootIno = sb_.root_ino;
+        rootIno_ = (sbRootIno != 0) ? sbRootIno : F2FS_ROOT_INO;
 
         if (totalBytes_ == 0) {
             totalBytes_ = totalBlocks_ * static_cast<uint64_t>(blockSize_);
@@ -1241,6 +1327,7 @@ private:
 
         LoadBitmapsFromCpLocked(sb_, cp_, activeCpBlkAddr_, sitBitmap_, natBitmap_);
         LoadNatJournalFromCpLocked(sb_, cp_, activeCpBlkAddr_, natJournalCache_);
+        LoadSitJournalFromCpLocked(sb_, cp_, activeCpBlkAddr_, sitJournalCache_);
 
         // Ensure bitmap vectors are sized to at least logical SIT/NAT block coverage
         const uint32_t logicalSitBlocks = (sb_.segment_count_sit / 2U) * blksPerSeg;
@@ -1250,9 +1337,14 @@ private:
         if (sitBitmap_.size() < minSitBytes) sitBitmap_.resize(minSitBytes, 0);
         if (natBitmap_.size() < minNatBytes) natBitmap_.resize(minNatBytes, 0);
 
-        // Reload SIT directly from disk
+        // Reload SIT directly from disk and overlay active CP SIT journal
         if (!LoadSitTableFromDiskLocked(sb_, sitBitmap_, committedSit_)) {
             committedSit_.assign(sb_.segment_count_main, F2fsSitEntry{});
+        }
+        for (const auto& kv : sitJournalCache_) {
+            if (kv.first < committedSit_.size()) {
+                committedSit_[kv.first] = kv.second;
+            }
         }
         workingSit_ = committedSit_;
         committedCp_ = cp_;
@@ -1471,9 +1563,12 @@ private:
             const uint32_t byteIdx = i / 8U;
             const uint8_t bitMask = static_cast<uint8_t>(1U << (i % 8U));
             if (byteIdx < bitmapSize && (bitmap[byteIdx] & bitMask)) {
-                const auto& de = dentries[i];
+                F2fsDirEntry de{};
+                std::memcpy(&de, &dentries[i], sizeof(de));
                 const uint16_t nameLen = de.name_len;
-                if (nameLen > 0 && nameLen <= F2FS_NAME_LEN && de.ino != 0) {
+                const uint32_t entryIno = de.ino;
+                const uint8_t fileType = de.file_type;
+                if (nameLen > 0 && nameLen <= F2FS_NAME_LEN && entryIno != 0) {
                     std::string name;
                     name.reserve(nameLen);
                     const uint32_t slotsNeeded = (nameLen + F2FS_SLOT_LEN - 1U) / F2FS_SLOT_LEN;
@@ -1483,7 +1578,7 @@ private:
                         name.append(reinterpret_cast<const char*>(filenames[i + s]), copyBytes);
                     }
                     if (name != "." && name != "..") {
-                        outEntries.push_back({de.ino, std::move(name), de.file_type});
+                        outEntries.push_back({entryIno, std::move(name), fileType});
                     }
                     if (slotsNeeded > 1U) {
                         i += slotsNeeded - 1U;
@@ -1505,7 +1600,8 @@ private:
         }
 
         outEntries.push_back({dirIno, ".", F2FS_FT_DIR});
-        const uint32_t pino = (node.inode.i_pino != 0) ? node.inode.i_pino : dirIno;
+        const uint32_t rawPino = node.inode.i_pino;
+        const uint32_t pino = (rawPino != 0) ? rawPino : dirIno;
         outEntries.push_back({pino, "..", F2FS_FT_DIR});
 
         if (node.inode.i_inline & F2FS_INLINE_DENTRY) {
@@ -1752,9 +1848,13 @@ private:
 
         const uint8_t segType = isNode ? CURSEG_HOT_NODE : CURSEG_HOT_DATA;
         const uint8_t sumType = isNode ? SUM_TYPE_NODE : SUM_TYPE_DATA;
-        const uint32_t curSeg = isNode ? cp_.cur_node_segno[0] : cp_.cur_data_segno[0];
-        const uint16_t curOff = isNode ? cp_.cur_node_blkoff[0] : cp_.cur_data_blkoff[0];
-        const uint32_t otherSeg = isNode ? cp_.cur_data_segno[0] : cp_.cur_node_segno[0];
+        const uint32_t nodeSeg0 = cp_.cur_node_segno[0];
+        const uint32_t dataSeg0 = cp_.cur_data_segno[0];
+        const uint16_t nodeOff0 = cp_.cur_node_blkoff[0];
+        const uint16_t dataOff0 = cp_.cur_data_blkoff[0];
+        const uint32_t curSeg = isNode ? nodeSeg0 : dataSeg0;
+        const uint16_t curOff = isNode ? nodeOff0 : dataOff0;
+        const uint32_t otherSeg = isNode ? dataSeg0 : nodeSeg0;
 
         auto segTypeMatches = [&](uint32_t s) -> bool {
             const bool emptyBoth = (GetSitValidCount(workingSit_[s]) == 0 && GetSitValidCount(committedSit_[s]) == 0);
@@ -1891,7 +1991,8 @@ private:
         if (maxNids64 <= 4ULL) return false;
         const uint32_t maxNids = static_cast<uint32_t>(maxNids64);
 
-        uint32_t start = std::max<uint32_t>(cp_.next_free_nid, 4U);
+        const uint32_t cpNextNid = cp_.next_free_nid;
+        uint32_t start = std::max<uint32_t>(cpNextNid, 4U);
         if (start >= maxNids) start = 4U;
 
         for (uint32_t cand = start; cand < maxNids; ++cand) {
@@ -1915,7 +2016,8 @@ private:
         F2fsNatEntry prevNat{};
         const bool hadExisting = ResolveNatEntryFromDiskLocked(
             sb_, natBitmap_, natJournalCache_, nid, prevNat, true);
-        const uint32_t oldBlk = hadExisting ? prevNat.block_addr : NULL_ADDR;
+        const uint32_t prevBlk = prevNat.block_addr;
+        const uint32_t oldBlk = hadExisting ? prevBlk : NULL_ADDR;
         const uint8_t ver = prevNat.version;
 
         uint32_t targetBlk = NULL_ADDR;
@@ -1933,7 +2035,7 @@ private:
         }
 
         node.footer.nid = nid;
-        node.footer.cp_ver = static_cast<uint32_t>(cp_.checkpoint_ver + 1ULL);
+        node.footer.cp_ver = cp_.checkpoint_ver + 1ULL;
         StampNodeChecksum(node);
 
         if (!WriteBlockLocked(targetBlk, &node)) {
@@ -1986,7 +2088,7 @@ private:
 
         const uint32_t blksPerSeg = 1U << sb_.log_blocks_per_seg;
 
-        // Fold any external NAT journal entries into pendingNatEntries_ before emitting a clean CP summary
+        // Fold any external NAT/SIT journal entries before emitting a clean CP summary
         if (!natJournalCache_.empty()) {
             for (const auto& kv : natJournalCache_) {
                 if (pendingNatEntries_.find(kv.first) == pendingNatEntries_.end()) {
@@ -1994,17 +2096,19 @@ private:
                 }
             }
         }
+        if (!sitJournalCache_.empty()) {
+            for (const auto& kv : sitJournalCache_) {
+                dirtySitBlocks_.insert(kv.first / SIT_ENTRY_PER_BLOCK);
+            }
+        }
 
         // 1. Recompute exact valid_block_count and free_segment_count from workingSit_
         uint64_t exactValidBlks = 0;
-        uint32_t exactFreeSegs = 0;
         for (const auto& se : workingSit_) {
-            const uint16_t cnt = GetSitValidCount(se);
-            exactValidBlks += cnt;
-            if (cnt == 0) exactFreeSegs++;
+            exactValidBlks += GetSitValidCount(se);
         }
         cp_.valid_block_count = exactValidBlks;
-        cp_.free_segment_count = exactFreeSegs;
+        cp_.free_segment_count = CountFreeSegments(workingSit_, cp_, sb_.segment_count_main);
 
         // 2. Write dirty SSA blocks with F2fsCrc32
         const uint32_t maxSsaBlks = sb_.segment_count_ssa * blksPerSeg;
@@ -2112,6 +2216,7 @@ private:
         natBitmap_ = std::move(newNatBitmap);
         sitBitmap_ = std::move(newSitBitmap);
         natJournalCache_.clear();
+        sitJournalCache_.clear();
         committedSit_ = workingSit_;
         pendingNatEntries_.clear();
         dirtySitBlocks_.clear();
@@ -2411,7 +2516,8 @@ private:
         }
         if (inode.i_inline & F2FS_INLINE_DATA) {
             const uint8_t* pInline = reinterpret_cast<const uint8_t*>(inode.i_addr) + layout.inlineOffsetBytes;
-            const size_t len = static_cast<size_t>(std::min<uint64_t>(inode.i_size, layout.maxInlineBytes));
+            const uint64_t fsz = inode.i_size;
+            const size_t len = static_cast<size_t>(std::min<uint64_t>(fsz, layout.maxInlineBytes));
             outCrc = Crc32c::Calculate(std::span<const uint8_t>(pInline, len));
             return true;
         }
@@ -2597,7 +2703,8 @@ private:
         blk0.dentry_bitmap[0] = 0x03;
         blk0.dentry[0] = F2fsDirEntry{0, dirIno, 1, F2FS_FT_DIR};
         blk0.filename[0][0] = '.';
-        const uint32_t pino = dirNode.inode.i_pino ? dirNode.inode.i_pino : dirIno;
+        const uint32_t rawPino = dirNode.inode.i_pino;
+        const uint32_t pino = rawPino ? rawPino : dirIno;
         blk0.dentry[1] = F2fsDirEntry{0, pino, 2, F2FS_FT_DIR};
         blk0.filename[1][0] = '.';
         blk0.filename[1][1] = '.';
@@ -2842,7 +2949,8 @@ private:
         if (!ComputeInodeLayout(fileNode.inode, sb_.feature, layout)) return false;
 
         std::vector<uint8_t> blk0(blockSize_, 0);
-        const size_t copyLen = static_cast<size_t>(std::min<uint64_t>(fileNode.inode.i_size, layout.maxInlineBytes));
+        const uint64_t fsz = fileNode.inode.i_size;
+        const size_t copyLen = static_cast<size_t>(std::min<uint64_t>(fsz, layout.maxInlineBytes));
         if (copyLen > 0) {
             const uint8_t* pInline = reinterpret_cast<const uint8_t*>(fileNode.inode.i_addr) + layout.inlineOffsetBytes;
             std::memcpy(blk0.data(), pInline, copyLen);
@@ -2870,7 +2978,8 @@ private:
             F2fsInodeLayout layout{};
             if (!ComputeInodeLayout(fileNode.inode, sb_.feature, layout)) return false;
             uint8_t* pInline = reinterpret_cast<uint8_t*>(fileNode.inode.i_addr) + layout.inlineOffsetBytes;
-            const size_t oldCap = static_cast<size_t>(std::min<uint64_t>(fileNode.inode.i_size, layout.maxInlineBytes));
+            const uint64_t fsz = fileNode.inode.i_size;
+            const size_t oldCap = static_cast<size_t>(std::min<uint64_t>(fsz, layout.maxInlineBytes));
             const size_t newCap = static_cast<size_t>(std::min<uint64_t>(newSize, layout.maxInlineBytes));
             if (oldCap > newCap) {
                 std::memset(pInline + newCap, 0, oldCap - newCap);
@@ -2947,7 +3056,8 @@ private:
             if (!ShrinkFileInodeLocked(fileNode, ino, endOffset)) return false;
         }
 
-        const uint64_t targetSize = truncateToEnd ? endOffset : std::max<uint64_t>(fileNode.inode.i_size, endOffset);
+        const uint64_t curSize = fileNode.inode.i_size;
+        const uint64_t targetSize = truncateToEnd ? endOffset : std::max<uint64_t>(curSize, endOffset);
 
         F2fsInodeLayout layout{};
         if (!ComputeInodeLayout(fileNode.inode, sb_.feature, layout)) return false;
@@ -3312,7 +3422,8 @@ private:
 
         const uint32_t bs = 1U << fsckSb.log_blocksize;
         const uint32_t blksPerSeg = 1U << fsckSb.log_blocks_per_seg;
-        const uint32_t rootIno = (fsckSb.root_ino != 0) ? fsckSb.root_ino : F2FS_ROOT_INO;
+        const uint32_t fsckRoot = fsckSb.root_ino;
+        const uint32_t rootIno = (fsckRoot != 0) ? fsckRoot : F2FS_ROOT_INO;
 
         report.totalBlocks = fsckSb.block_count;
         report.totalSegments = fsckSb.segment_count;
@@ -3378,12 +3489,14 @@ private:
             addMetaErr("Checkpoint block count bounds invalid");
         }
 
-        // 3. Load SIT bitmap, NAT bitmap, NAT journal, SIT entries, & SSA blocks directly from disk
+        // 3. Load SIT bitmap, NAT bitmap, NAT/SIT journals, SIT entries, & SSA blocks directly from disk
         std::vector<uint8_t> fsckSitBitmap;
         std::vector<uint8_t> fsckNatBitmap;
         std::unordered_map<uint32_t, F2fsNatEntry> fsckNatJournal;
+        std::unordered_map<uint32_t, F2fsSitEntry> fsckSitJournal;
         LoadBitmapsFromCpLocked(fsckSb, fsckCp, fsckCpBlkAddr, fsckSitBitmap, fsckNatBitmap);
         LoadNatJournalFromCpLocked(fsckSb, fsckCp, fsckCpBlkAddr, fsckNatJournal);
+        LoadSitJournalFromCpLocked(fsckSb, fsckCp, fsckCpBlkAddr, fsckSitJournal);
 
         std::vector<F2fsSitEntry> fsckSit;
         if (!LoadSitTableFromDiskLocked(fsckSb, fsckSitBitmap, fsckSit)) {
@@ -3391,11 +3504,15 @@ private:
             report.isClean = false;
             return true;
         }
+        for (const auto& kv : fsckSitJournal) {
+            if (kv.first < fsckSit.size()) {
+                fsckSit[kv.first] = kv.second;
+            }
+        }
         report.sitBlocksVerified = (fsckSb.segment_count_main + SIT_ENTRY_PER_BLOCK - 1U) / SIT_ENTRY_PER_BLOCK;
 
         std::unordered_map<uint32_t, F2fsSummaryBlock> fsckSsaMap;
         uint64_t sitTotalValid = 0;
-        uint32_t sitFreeSegs = 0;
         const uint32_t maxSsaBlks = fsckSb.segment_count_ssa * blksPerSeg;
 
         for (uint32_t s = 0; s < fsckSb.segment_count_main; ++s) {
@@ -3406,9 +3523,7 @@ private:
                            std::to_string(storedCnt) + ", bitmap=" + std::to_string(popCnt) + ")");
             }
             sitTotalValid += popCnt;
-            if (popCnt == 0) {
-                sitFreeSegs++;
-            } else if (s < maxSsaBlks) {
+            if (popCnt > 0 && s < maxSsaBlks) {
                 F2fsSummaryBlock ssaBlk{};
                 if (!ReadBlockLocked(fsckSb.ssa_blkaddr + s, &ssaBlk)) {
                     addMetaErr("Failed to read SSA block for segment " + std::to_string(s));
@@ -3427,6 +3542,7 @@ private:
                 }
             }
         }
+        const uint32_t sitFreeSegs = CountFreeSegments(fsckSit, fsckCp, fsckSb.segment_count_main);
 
         if (sitTotalValid != fsckCp.valid_block_count) {
             addMetaErr("SIT valid block sum (" + std::to_string(sitTotalValid) +
@@ -3702,8 +3818,9 @@ private:
                     } else if (node.inode.i_inline & F2FS_INLINE_DATA) {
                         const uint8_t* pInline = reinterpret_cast<const uint8_t*>(node.inode.i_addr) +
                                                  layout.inlineOffsetBytes;
+                        const uint64_t fsz = node.inode.i_size;
                         const size_t len = static_cast<size_t>(
-                            std::min<uint64_t>(node.inode.i_size, layout.maxInlineBytes));
+                            std::min<uint64_t>(fsz, layout.maxInlineBytes));
                         calcCrc = Crc32c::Calculate(std::span<const uint8_t>(pInline, len));
                     } else {
                         std::vector<uint8_t> blkBuf(bs, 0);
@@ -3805,7 +3922,8 @@ private:
             }
             for (uint32_t e = 0; e < NAT_ENTRY_PER_BLOCK; ++e) {
                 const uint32_t nid = nb * NAT_ENTRY_PER_BLOCK + e;
-                if (nid == 0) continue;
+                // Skip reserved virtual NIDs (0, node_ino=1, meta_ino=2) initialized by mkfs.f2fs
+                if (nid == 0 || nid == fsckSb.node_ino || nid == fsckSb.meta_ino) continue;
                 F2fsNatEntry ne = natBlock.entries[e];
                 auto jit = fsckNatJournal.find(nid);
                 if (jit != fsckNatJournal.end()) ne = jit->second;
@@ -3867,6 +3985,7 @@ private:
     std::vector<uint8_t> natBitmap_;
     std::vector<uint8_t> sitBitmap_;
     std::unordered_map<uint32_t, F2fsNatEntry> natJournalCache_;
+    std::unordered_map<uint32_t, F2fsSitEntry> sitJournalCache_;
 
     // SIT allocation state loaded strictly from disk on mount (1-checkpoint deferred free)
     std::vector<F2fsSitEntry> committedSit_;
