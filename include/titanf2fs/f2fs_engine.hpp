@@ -508,7 +508,7 @@ public:
         F2fsInode inode{};
         if (!ReadInodeLocked(ino, inode)) return false;
         if ((inode.i_mode & F2FS_S_IFMT) == F2FS_S_IFDIR) return false;
-        if (inode.i_size > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) return false;
+        if (inode.i_size > MAX_SINGLE_READ_SIZE) return false;
         return ReadFileDataLocked(inode, 0, static_cast<size_t>(inode.i_size), outData);
     }
 
@@ -666,6 +666,14 @@ public:
 private:
     static constexpr uint32_t MAX_CP_PAYLOAD_BLOCKS = 1024U; // 4 MiB max payload
     static constexpr size_t   MAX_BITMAP_BYTES      = 4ULL * 1024 * 1024;
+    static constexpr uint64_t MAX_SINGLE_READ_SIZE  = 256ULL * 1024 * 1024;
+    static constexpr uint64_t MAX_DIR_BLOCKS        = 4096ULL;
+    static constexpr uint32_t MAX_MAIN_SEGMENTS     = 1048576U;
+
+    static uint64_t BlocksForBytes(uint64_t bytes, uint32_t blkSize) noexcept {
+        if (blkSize == 0 || bytes == 0) return 0;
+        return (bytes / blkSize) + ((bytes % blkSize) ? 1ULL : 0ULL);
+    }
 
     // ========================================================================
     // MSB-First Bit Helpers (F2FS NAT/SIT Bitmaps & SIT valid_map[64])
@@ -1009,10 +1017,46 @@ private:
 
     bool ValidateSuperBlockStruct(const F2fsSuperBlock& cand) const noexcept {
         if (cand.magic != F2FS_SUPER_MAGIC) return false;
-        if (cand.log_blocksize < 9 || cand.log_blocksize > 16) return false;
-        if (cand.log_blocks_per_seg < 1 || cand.log_blocks_per_seg >= 30) return false;
-        if (cand.block_count == 0) return false;
+        // F2FS fixed 4 KiB blocks and 512 blocks/segment (matches 4096B F2fsNode/F2fsDentryBlock & 512-entry SIT/SSA)
+        if (cand.log_blocksize != 12U) return false;
+        if (cand.log_blocks_per_seg != 9U) return false;
+        if (cand.block_count == 0 || cand.block_count > (std::numeric_limits<uint64_t>::max)() / F2FS_BLKSIZE) {
+            return false;
+        }
+        if (dev_ && dev_->getTotalBlocks() > 0 && cand.block_count > dev_->getTotalBlocks()) {
+            return false;
+        }
         if (cand.cp_payload > MAX_CP_PAYLOAD_BLOCKS) return false;
+        if (cand.segment_count_ckpt < 2U || cand.segment_count_sit < 2U ||
+            cand.segment_count_nat < 2U || cand.segment_count_ssa < 1U ||
+            cand.segment_count_main < 1U || cand.segment_count_main > MAX_MAIN_SEGMENTS) {
+            return false;
+        }
+        const uint64_t sumSegs = static_cast<uint64_t>(cand.segment_count_ckpt) +
+                                 cand.segment_count_sit + cand.segment_count_nat +
+                                 cand.segment_count_ssa + cand.segment_count_main;
+        if (sumSegs != cand.segment_count) return false;
+        constexpr uint64_t kBlksPerSeg = F2FS_BLOCKS_PER_SEGMENT;
+        if (sumSegs > cand.block_count / kBlksPerSeg) return false;
+        auto areaFits = [&](uint32_t startBlk, uint32_t segCnt) noexcept -> bool {
+            const uint64_t areaBlks = static_cast<uint64_t>(segCnt) * kBlksPerSeg;
+            return static_cast<uint64_t>(startBlk) <= cand.block_count &&
+                   areaBlks <= cand.block_count - static_cast<uint64_t>(startBlk);
+        };
+        if (static_cast<uint64_t>(cand.segment0_blkaddr) > cand.block_count ||
+            sumSegs * kBlksPerSeg > cand.block_count - static_cast<uint64_t>(cand.segment0_blkaddr)) {
+            return false;
+        }
+        if (!areaFits(cand.cp_blkaddr, cand.segment_count_ckpt) ||
+            !areaFits(cand.sit_blkaddr, cand.segment_count_sit) ||
+            !areaFits(cand.nat_blkaddr, cand.segment_count_nat) ||
+            !areaFits(cand.ssa_blkaddr, cand.segment_count_ssa) ||
+            !areaFits(cand.main_blkaddr, cand.segment_count_main)) {
+            return false;
+        }
+        if ((cand.feature & F2FS_FEATURE_SB_CHKSUM) != 0 && cand.checksum_offset == 0) {
+            return false;
+        }
         if (cand.checksum_offset != 0) {
             if (cand.checksum_offset != offsetof(F2fsSuperBlock, crc)) return false;
             const uint32_t calc = F2fsCrc32::Calculate(
@@ -1169,8 +1213,9 @@ private:
         if (startSum == 0 || startSum >= endSum) return;
 
         std::vector<uint8_t> blockBuf(bs, 0);
-        const uint32_t firstSumBlk = cpBlkAddr + startSum;
-        if (!ReadBytesLocked(static_cast<uint64_t>(firstSumBlk) * bs, bs, blockBuf.data())) return;
+        const uint64_t firstSumBlk = static_cast<uint64_t>(cpBlkAddr) + startSum;
+        if (firstSumBlk >= sb.block_count) return;
+        if (!ReadBytesLocked(firstSumBlk * bs, bs, blockBuf.data())) return;
 
         if (cp.ckpt_flags & CP_COMPACT_SUM_FLAG) {
             ParseNatJournalRegion(blockBuf.data(), SUM_JOURNAL_SIZE, outJournal);
@@ -1219,14 +1264,16 @@ private:
 
         std::vector<uint8_t> blockBuf(bs, 0);
         if (cp.ckpt_flags & CP_COMPACT_SUM_FLAG) {
-            const uint32_t firstSumBlk = cpBlkAddr + startSum;
-            if (!ReadBytesLocked(static_cast<uint64_t>(firstSumBlk) * bs, bs, blockBuf.data())) return;
+            const uint64_t firstSumBlk = static_cast<uint64_t>(cpBlkAddr) + startSum;
+            if (firstSumBlk >= sb.block_count) return;
+            if (!ReadBytesLocked(firstSumBlk * bs, bs, blockBuf.data())) return;
             ParseSitJournalRegion(blockBuf.data() + SUM_JOURNAL_SIZE, SUM_JOURNAL_SIZE,
                                   sb.segment_count_main, outJournal);
         } else {
             if (startSum + 2U >= endSum) return;
-            const uint32_t coldSumBlk = cpBlkAddr + startSum + 2U;
-            if (!ReadBytesLocked(static_cast<uint64_t>(coldSumBlk) * bs, bs, blockBuf.data())) return;
+            const uint64_t coldSumBlk = static_cast<uint64_t>(cpBlkAddr) + startSum + 2U;
+            if (coldSumBlk >= sb.block_count) return;
+            if (!ReadBytesLocked(coldSumBlk * bs, bs, blockBuf.data())) return;
             constexpr size_t journalOffset = 3584U;
             constexpr size_t footerOffset = F2FS_BLKSIZE - 5U;
             if (blockBuf[footerOffset] == SUM_TYPE_DATA) {
@@ -1436,7 +1483,10 @@ private:
         if (!ResolveNodeBlockLocked(nid, blkAddr)) {
             return false;
         }
-        return ReadBlockLocked(blkAddr, &outNode);
+        if (!ReadBlockLocked(blkAddr, &outNode)) {
+            return false;
+        }
+        return VerifyNodeChecksum(outNode);
     }
 
     bool ReadInodeLocked(uint32_t ino, F2fsInode& outInode) {
@@ -1569,10 +1619,13 @@ private:
                 const uint32_t entryIno = de.ino;
                 const uint8_t fileType = de.file_type;
                 if (nameLen > 0 && nameLen <= F2FS_NAME_LEN && entryIno != 0) {
+                    const uint32_t slotsNeeded = (nameLen + F2FS_SLOT_LEN - 1U) / F2FS_SLOT_LEN;
+                    if (slotsNeeded == 0 || i + slotsNeeded > nrDentry) {
+                        break;
+                    }
                     std::string name;
                     name.reserve(nameLen);
-                    const uint32_t slotsNeeded = (nameLen + F2FS_SLOT_LEN - 1U) / F2FS_SLOT_LEN;
-                    for (uint32_t s = 0; s < slotsNeeded && (i + s) < nrDentry; ++s) {
+                    for (uint32_t s = 0; s < slotsNeeded; ++s) {
                         const size_t copyBytes = std::min<size_t>(
                             F2FS_SLOT_LEN, static_cast<size_t>(nameLen) - name.size());
                         name.append(reinterpret_cast<const char*>(filenames[i + s]), copyBytes);
@@ -1621,9 +1674,9 @@ private:
             return true;
         }
 
-        uint64_t totalDirBlocks64 = (node.inode.i_size + blockSize_ - 1ULL) / blockSize_;
+        uint64_t totalDirBlocks64 = BlocksForBytes(node.inode.i_size, blockSize_);
         if (totalDirBlocks64 == 0) totalDirBlocks64 = 1;
-        const uint32_t totalDirBlocks = static_cast<uint32_t>(std::min<uint64_t>(totalDirBlocks64, 4096ULL));
+        const uint32_t totalDirBlocks = static_cast<uint32_t>(std::min<uint64_t>(totalDirBlocks64, MAX_DIR_BLOCKS));
 
         for (uint32_t b = 0; b < totalDirBlocks; ++b) {
             uint32_t blkAddr = 0;
@@ -1648,8 +1701,9 @@ private:
         const uint64_t fileSize = inode.i_size;
         if (fileOffset >= fileSize) return true;
 
-        const size_t bytesToRead = static_cast<size_t>(
-            std::min<uint64_t>(static_cast<uint64_t>(size), fileSize - fileOffset));
+        const uint64_t avail64 = std::min<uint64_t>(static_cast<uint64_t>(size), fileSize - fileOffset);
+        if (avail64 > MAX_SINGLE_READ_SIZE) return false;
+        const size_t bytesToRead = static_cast<size_t>(avail64);
         outData.resize(bytesToRead);
         if (bytesToRead == 0) return true;
 
@@ -1883,11 +1937,12 @@ private:
         }
 
         // 2. Pick a completely free segment (empty in BOTH workingSit_ and committedSit_)
+        const uint32_t baseSeg = (curSeg < mainSegs) ? curSeg : 0U;
         if (chosenSeg == mainSegs) {
             for (uint32_t pass = 0; pass < 2 && chosenSeg == mainSegs; ++pass) {
                 for (uint32_t i = 0; i < mainSegs; ++i) {
-                    const uint32_t s = (curSeg + 1U + i) % mainSegs;
-                    if (pass == 0 && s == otherSeg) continue;
+                    const uint32_t s = (baseSeg + 1U + i) % mainSegs;
+                    if (pass == 0 && (s == otherSeg || IsActiveCurseg(cp_, s))) continue;
                     if (GetSitValidCount(workingSit_[s]) == 0 && GetSitValidCount(committedSit_[s]) == 0) {
                         chosenSeg = s;
                         chosenOff = 0;
@@ -1901,7 +1956,7 @@ private:
         // 3. Threaded logging (SSR): reuse freed slots in existing same-type segments
         if (chosenSeg == mainSegs) {
             for (uint32_t i = 0; i < mainSegs && chosenSeg == mainSegs; ++i) {
-                const uint32_t s = (curSeg + i) % mainSegs;
+                const uint32_t s = (baseSeg + i) % mainSegs;
                 if (!segTypeMatches(s)) continue;
                 for (uint32_t o = 0; o < blksPerSeg; ++o) {
                     if (IsBlockFreeForAllocLocked(s, o)) {
@@ -2491,8 +2546,9 @@ private:
                 outCrc = Crc32c::Calculate(std::span<const uint8_t>(base, layout.maxInlineBytes));
                 return true;
             }
-            uint64_t totalDirBlks = (inode.i_size + blockSize_ - 1ULL) / blockSize_;
+            uint64_t totalDirBlks = BlocksForBytes(inode.i_size, blockSize_);
             if (totalDirBlks == 0) totalDirBlks = 1;
+            if (totalDirBlks > MAX_DIR_BLOCKS) return false;
             std::vector<uint8_t> blkBuf(blockSize_, 0);
             uint32_t crc = 0U;
             for (uint64_t b = 0; b < totalDirBlks; ++b) {
@@ -2577,10 +2633,12 @@ private:
             std::memset(&dentries[idx], 0, sizeof(F2fsDirEntry));
             std::memset(filenames[idx], 0, F2FS_SLOT_LEN);
         }
-        dentries[startSlot].hash_code = HashFilename(name);
-        dentries[startSlot].ino = childIno;
-        dentries[startSlot].name_len = static_cast<uint16_t>(name.size());
-        dentries[startSlot].file_type = fileType;
+        F2fsDirEntry head{};
+        head.hash_code = HashFilename(name);
+        head.ino = childIno;
+        head.name_len = static_cast<uint16_t>(name.size());
+        head.file_type = fileType;
+        std::memcpy(&dentries[startSlot], &head, sizeof(head));
 
         for (uint32_t s = 0; s < slotsNeeded; ++s) {
             const size_t offset = static_cast<size_t>(s) * F2FS_SLOT_LEN;
@@ -2596,18 +2654,21 @@ private:
             const uint32_t byteIdx = i / 8U;
             const uint8_t bitMask = static_cast<uint8_t>(1U << (i % 8U));
             if (byteIdx < bitmapSize && (bitmap[byteIdx] & bitMask)) {
-                const uint16_t nameLen = dentries[i].name_len;
-                if (nameLen > 0 && nameLen <= F2FS_NAME_LEN && dentries[i].ino != 0) {
+                F2fsDirEntry de{};
+                std::memcpy(&de, &dentries[i], sizeof(de));
+                const uint16_t nameLen = de.name_len;
+                if (nameLen > 0 && nameLen <= F2FS_NAME_LEN && de.ino != 0) {
                     const uint32_t slotsNeeded = (nameLen + F2FS_SLOT_LEN - 1U) / F2FS_SLOT_LEN;
+                    if (slotsNeeded == 0 || i + slotsNeeded > nrDentry) break;
                     std::string name;
                     name.reserve(nameLen);
-                    for (uint32_t s = 0; s < slotsNeeded && (i + s) < nrDentry; ++s) {
+                    for (uint32_t s = 0; s < slotsNeeded; ++s) {
                         const size_t copyBytes = std::min<size_t>(
                             F2FS_SLOT_LEN, static_cast<size_t>(nameLen) - name.size());
                         name.append(reinterpret_cast<const char*>(filenames[i + s]), copyBytes);
                     }
                     if (name == targetName) {
-                        for (uint32_t s = 0; s < slotsNeeded && (i + s) < nrDentry; ++s) {
+                        for (uint32_t s = 0; s < slotsNeeded; ++s) {
                             const uint32_t idx = i + s;
                             bitmap[idx / 8U] &= static_cast<uint8_t>(~(1U << (idx % 8U)));
                             std::memset(&dentries[idx], 0, sizeof(F2fsDirEntry));
@@ -2625,8 +2686,9 @@ private:
     bool InsertIntoMultiBlockDirLocked(F2fsNode& dirNode, uint32_t dirIno,
                                        const std::string& name, uint32_t childIno, uint8_t fileType) {
         const uint32_t slotsNeeded = (static_cast<uint32_t>(name.size()) + F2FS_SLOT_LEN - 1U) / F2FS_SLOT_LEN;
-        uint64_t totalDirBlocks64 = (dirNode.inode.i_size + blockSize_ - 1ULL) / blockSize_;
+        uint64_t totalDirBlocks64 = BlocksForBytes(dirNode.inode.i_size, blockSize_);
         if (totalDirBlocks64 == 0) totalDirBlocks64 = 1;
+        if (totalDirBlocks64 >= MAX_DIR_BLOCKS) return false;
         const uint32_t totalDirBlocks = static_cast<uint32_t>(totalDirBlocks64);
 
         for (uint32_t b = 0; b < totalDirBlocks; ++b) {
@@ -2799,9 +2861,9 @@ private:
             removed = RemoveDentryFromSlots(bitmap, layout.inlineBitmapBytes, dentries, filenames,
                                             layout.nrInlineDentry, name);
         } else {
-            uint64_t totalDirBlocks64 = (dirNode.inode.i_size + blockSize_ - 1ULL) / blockSize_;
+            uint64_t totalDirBlocks64 = BlocksForBytes(dirNode.inode.i_size, blockSize_);
             if (totalDirBlocks64 == 0) totalDirBlocks64 = 1;
-            const uint32_t totalDirBlocks = static_cast<uint32_t>(totalDirBlocks64);
+            const uint32_t totalDirBlocks = static_cast<uint32_t>(std::min<uint64_t>(totalDirBlocks64, MAX_DIR_BLOCKS));
 
             for (uint32_t b = 0; b < totalDirBlocks; ++b) {
                 uint32_t oldBlk = NULL_ADDR;
@@ -2812,16 +2874,37 @@ private:
                 if (!ReadBlockLocked(oldBlk, &dblk)) return false;
                 if (RemoveDentryFromSlots(dblk.dentry_bitmap, SIZE_OF_DENTRY_BITMAP,
                                           dblk.dentry, dblk.filename, NR_DENTRY_IN_BLOCK, name)) {
-                    uint32_t newBlk = NULL_ADDR;
-                    if (!WriteDataBlockCowLocked(oldBlk, dirIno, static_cast<uint16_t>(b & 0xFFFFU),
-                                                 &dblk, newBlk)) {
-                        return false;
+                    if (b > 0 && PopcountBitmap(dblk.dentry_bitmap, SIZE_OF_DENTRY_BITMAP) == 0) {
+                        // Reclaim completely empty non-zero dentry block (preserves 1-CP deferred free)
+                        uint32_t prevSlotBlk = NULL_ADDR;
+                        int64_t deltaNodes = 0;
+                        if (!SetDataBlockLocked(dirNode, dirIno, b, NULL_ADDR, prevSlotBlk, deltaNodes)) return false;
+                        FreeMainBlockLocked(oldBlk);
+                        if (dirNode.inode.i_blocks > 1) dirNode.inode.i_blocks--;
+                        dirNode.inode.i_blocks = static_cast<uint64_t>(
+                            static_cast<int64_t>(dirNode.inode.i_blocks) + deltaNodes);
+
+                        // Trim trailing empty dentry blocks from directory i_size down to minimum 1 block
+                        uint32_t newTotalBlks = totalDirBlocks;
+                        while (newTotalBlks > 1U) {
+                            uint32_t tailBlk = NULL_ADDR;
+                            if (!ResolveDataBlockLocked(dirNode.inode, newTotalBlks - 1U, tailBlk)) break;
+                            if (IsValidBlockAddr(tailBlk)) break;
+                            --newTotalBlks;
+                        }
+                        dirNode.inode.i_size = static_cast<uint64_t>(newTotalBlks) * blockSize_;
+                    } else {
+                        uint32_t newBlk = NULL_ADDR;
+                        if (!WriteDataBlockCowLocked(oldBlk, dirIno, static_cast<uint16_t>(b & 0xFFFFU),
+                                                     &dblk, newBlk)) {
+                            return false;
+                        }
+                        uint32_t prevSlotBlk = NULL_ADDR;
+                        int64_t deltaNodes = 0;
+                        if (!SetDataBlockLocked(dirNode, dirIno, b, newBlk, prevSlotBlk, deltaNodes)) return false;
+                        dirNode.inode.i_blocks = static_cast<uint64_t>(
+                            static_cast<int64_t>(dirNode.inode.i_blocks) + deltaNodes);
                     }
-                    uint32_t prevSlotBlk = NULL_ADDR;
-                    int64_t deltaNodes = 0;
-                    if (!SetDataBlockLocked(dirNode, dirIno, b, newBlk, prevSlotBlk, deltaNodes)) return false;
-                    dirNode.inode.i_blocks = static_cast<uint64_t>(
-                        static_cast<int64_t>(dirNode.inode.i_blocks) + deltaNodes);
                     removed = true;
                     break;
                 }
@@ -2991,8 +3074,8 @@ private:
             return true;
         }
 
-        const uint64_t oldBlocks = (fileNode.inode.i_size + blockSize_ - 1ULL) / blockSize_;
-        const uint64_t newBlocks = (newSize + blockSize_ - 1ULL) / blockSize_;
+        const uint64_t oldBlocks = BlocksForBytes(fileNode.inode.i_size, blockSize_);
+        const uint64_t newBlocks = BlocksForBytes(newSize, blockSize_);
 
         // Zero trailing bytes in last kept partial block
         if (newSize > 0 && (newSize % blockSize_) != 0U) {
@@ -3794,25 +3877,33 @@ private:
                                               layout.inlineOffsetBytes;
                         calcCrc = Crc32c::Calculate(std::span<const uint8_t>(base, layout.maxInlineBytes));
                     } else {
-                        uint64_t totalDirBlks = (node.inode.i_size + bs - 1ULL) / bs;
+                        uint64_t totalDirBlks = BlocksForBytes(node.inode.i_size, bs);
                         if (totalDirBlks == 0) totalDirBlks = 1;
-                        std::vector<uint8_t> blkBuf(bs, 0);
-                        for (uint64_t b = 0; b < totalDirBlks; ++b) {
-                            uint32_t physBlk = NULL_ADDR;
-                            if (!resolveFsckDataBlock(node.inode, static_cast<uint32_t>(b), physBlk)) {
-                                readOk = false;
-                                break;
+                        if (totalDirBlks > MAX_DIR_BLOCKS) {
+                            addMetaErr("Directory inode " + std::to_string(ino) + " i_size exceeds maximum directory blocks");
+                            readOk = false;
+                        } else {
+                            std::vector<uint8_t> blkBuf(bs, 0);
+                            for (uint64_t b = 0; b < totalDirBlks; ++b) {
+                                uint32_t physBlk = NULL_ADDR;
+                                if (!resolveFsckDataBlock(node.inode, static_cast<uint32_t>(b), physBlk)) {
+                                    readOk = false;
+                                    break;
+                                }
+                                if (physBlk == NULL_ADDR || physBlk == NEW_ADDR) {
+                                    std::fill(blkBuf.begin(), blkBuf.end(), 0);
+                                } else if (!ReadBlockLocked(physBlk, blkBuf.data())) {
+                                    readOk = false;
+                                    break;
+                                }
+                                calcCrc = StreamCrc32cUpdate(calcCrc, blkBuf);
                             }
-                            if (physBlk == NULL_ADDR || physBlk == NEW_ADDR) {
-                                std::fill(blkBuf.begin(), blkBuf.end(), 0);
-                            } else if (!ReadBlockLocked(physBlk, blkBuf.data())) {
-                                readOk = false;
-                                break;
-                            }
-                            calcCrc = StreamCrc32cUpdate(calcCrc, blkBuf);
                         }
                     }
                 } else {
+                    const uint64_t maxCrcScanSize = std::max<uint64_t>(
+                        MAX_SINGLE_READ_SIZE,
+                        static_cast<uint64_t>(fsckSb.segment_count_main) * blksPerSeg * bs);
                     if (node.inode.i_size == 0) {
                         calcCrc = 0U;
                     } else if (node.inode.i_inline & F2FS_INLINE_DATA) {
@@ -3822,6 +3913,9 @@ private:
                         const size_t len = static_cast<size_t>(
                             std::min<uint64_t>(fsz, layout.maxInlineBytes));
                         calcCrc = Crc32c::Calculate(std::span<const uint8_t>(pInline, len));
+                    } else if (node.inode.i_size > maxCrcScanSize) {
+                        addMetaErr("File inode " + std::to_string(ino) + " i_size exceeds fsck CRC scan limit");
+                        readOk = false;
                     } else {
                         std::vector<uint8_t> blkBuf(bs, 0);
                         const std::vector<uint8_t> zeroBuf(bs, 0);
@@ -3887,8 +3981,12 @@ private:
                                      layout.nrInlineDentry, children);
                 }
             } else {
-                uint64_t totalDirBlks = (dirNode.inode.i_size + bs - 1ULL) / bs;
+                uint64_t totalDirBlks = BlocksForBytes(dirNode.inode.i_size, bs);
                 if (totalDirBlks == 0) totalDirBlks = 1;
+                if (totalDirBlks > MAX_DIR_BLOCKS) {
+                    addMetaErr("Directory inode " + std::to_string(curDirIno) + " exceeds MAX_DIR_BLOCKS");
+                    totalDirBlks = MAX_DIR_BLOCKS;
+                }
                 for (uint64_t b = 0; b < totalDirBlks; ++b) {
                     uint32_t blkAddr = NULL_ADDR;
                     if (!resolveFsckDataBlock(dirNode.inode, static_cast<uint32_t>(b), blkAddr) ||

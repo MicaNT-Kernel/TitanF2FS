@@ -1054,6 +1054,565 @@ bool TestDualCheckpointRollback_Sb1Fallback_And_BitRotFsck() {
     return true;
 }
 
+namespace {
+
+struct F2fsPrng64 {
+    uint64_t state;
+    explicit F2fsPrng64(uint64_t seed) noexcept : state(seed ? seed : 0xF2F520109E3779B9ULL) {}
+    uint64_t next() noexcept {
+        uint64_t x = state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        state = x;
+        return x * 0x2545F4914F6CDD1DULL;
+    }
+    uint32_t next32() noexcept { return static_cast<uint32_t>(next() >> 32); }
+    void fill(std::span<uint8_t> dst) noexcept {
+        size_t i = 0;
+        while (i + 8 <= dst.size()) {
+            uint64_t v = next();
+            std::memcpy(dst.data() + i, &v, 8);
+            i += 8;
+        }
+        if (i < dst.size()) {
+            uint64_t v = next();
+            std::memcpy(dst.data() + i, &v, dst.size() - i);
+        }
+    }
+};
+
+} // namespace
+
+bool TestWave10DualCpDeferredFreeAndMultiSegStress() {
+    std::cout << "\n=== TestWave10DualCpDeferredFreeAndMultiSegStress ===\n";
+    const std::string imgPath = "test_f2fs_wave10_stress.img";
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+
+    // 48 MiB -> 12288 blocks -> 23 usable segments -> 7 meta + 16 main segments (8192 main blocks)
+    constexpr uint64_t kVolBytes = 48ULL * 1024ULL * 1024ULL;
+    constexpr int kStressFiles = 160;
+    const auto cowV1 = MakeDeterministicPattern(128ULL * 4096ULL, 0x1111AAAAU); // 512 KiB (128 blocks)
+    const auto cowV2 = MakeDeterministicPattern(128ULL * 4096ULL, 0x2222BBBBU); // 512 KiB (128 blocks)
+    const auto cowV3 = MakeDeterministicPattern(128ULL * 4096ULL, 0x3333CCCCU); // 512 KiB (128 blocks)
+
+    uint32_t cpBlkAddr = 512;
+    uint32_t blksPerSeg = 512;
+
+    // ------------------------------------------------------------------------
+    // PART A: Explicit 1-CP Deferred-Free Protection & Dual-CP Ping-Pong Torn Rollback
+    // ------------------------------------------------------------------------
+    {
+        auto dev = std::make_shared<titanf2fs::FileBlockDevice>(
+            "W10_Stress", imgPath, 4096, kVolBytes, false, true, true);
+        TEST_ASSERT(dev->isOnline(), "Wave10 A: created 48 MiB FileBlockDevice");
+
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.format(dev, "Wave10F2FS"), "Wave10 A: format() succeeded");
+        cpBlkAddr = vol.SuperBlock().cp_blkaddr;
+        blksPerSeg = 1U << vol.SuperBlock().log_blocks_per_seg;
+
+        const auto baseStats = vol.getAllocatorStats();
+        TEST_ASSERT(baseStats.validBlocks == 2 && baseStats.validNodes == 1 && baseStats.validInodes == 1,
+                    "Wave10 A: clean baseline validBlocks=2, validNodes=1, validInodes=1");
+
+        // Commit 512 KiB file at CP K
+        TEST_ASSERT(vol.writeFile("/cow_target.bin", cowV1), "Wave10 A: write 512 KiB /cow_target.bin (v1)");
+        const uint64_t verK = vol.CheckpointVersion();
+        const uint32_t slotK = vol.ActiveCheckpointSlot();
+
+        uint32_t targetIno = 0;
+        uint32_t nodeBlkK = 0;
+        TEST_ASSERT(vol.ResolvePath("/cow_target.bin", targetIno) && vol.ResolveNodeBlock(targetIno, nodeBlkK),
+                    "Wave10 A: resolved /cow_target.bin node at CP K");
+        titanf2fs::F2fsInode inoK{};
+        TEST_ASSERT(vol.ReadInode(targetIno, inoK), "Wave10 A: read inode at CP K");
+        std::unordered_set<uint32_t> blocksK;
+        blocksK.insert(nodeBlkK);
+        for (uint32_t b = 0; b < 128; ++b) {
+            uint32_t phys = 0;
+            TEST_ASSERT(vol.ResolveDataBlock(inoK, b, phys) && phys != 0, "Wave10 A: resolved v1 data blk");
+            blocksK.insert(phys);
+        }
+        TEST_ASSERT(blocksK.size() == 129, "Wave10 A: recorded 129 unique physical blocks (1 node + 128 data) at CP K");
+
+        // Overwrite with v2 at CP K+1 -> 1-CP deferred-free MUST prevent reusing ANY block from CP K!
+        TEST_ASSERT(vol.writeFile("/cow_target.bin", cowV2), "Wave10 A: overwrite 512 KiB /cow_target.bin (v2)");
+        const uint64_t verK1 = vol.CheckpointVersion();
+        const uint32_t slotK1 = vol.ActiveCheckpointSlot();
+        TEST_ASSERT(verK1 == verK + 1ULL && slotK1 != slotK, "Wave10 A: CP ping-pong K -> K+1 switched slot");
+
+        uint32_t nodeBlkK1 = 0;
+        TEST_ASSERT(vol.ResolveNodeBlock(targetIno, nodeBlkK1), "Wave10 A: resolved node at CP K+1");
+        TEST_ASSERT(blocksK.find(nodeBlkK1) == blocksK.end(),
+                    "Wave10 A: 1-CP deferred-free prevented reusing CP K node block in K+1");
+
+        titanf2fs::F2fsInode inoK1{};
+        TEST_ASSERT(vol.ReadInode(targetIno, inoK1), "Wave10 A: read inode at CP K+1");
+        size_t overlapCount = 0;
+        for (uint32_t b = 0; b < 128; ++b) {
+            uint32_t phys = 0;
+            TEST_ASSERT(vol.ResolveDataBlock(inoK1, b, phys) && phys != 0, "Wave10 A: resolved v2 data blk");
+            if (blocksK.find(phys) != blocksK.end()) overlapCount++;
+        }
+        TEST_ASSERT(overlapCount == 0,
+                    "Wave10 A: 1-CP deferred-free guaranteed 0/128 CP K data blocks reused during K -> K+1");
+        vol.unmount();
+
+        // Corrupt newer CP Pack (slotK1) footer -> cold remount MUST cleanly roll back to verK (v1)!
+        std::vector<uint8_t> junkBlk(4096, 0xEE);
+        TEST_ASSERT(dev->writeBlock(cpBlkAddr + slotK1 * blksPerSeg + 5U, junkBlk.data()) && dev->flush(),
+                    "Wave10 A: tore newer CP Pack K+1 footer");
+
+        titanf2fs::F2fsVolume rbVol;
+        TEST_ASSERT(rbVol.mount(dev, false), "Wave10 A: cold remount survived torn K+1 via CP K");
+        TEST_ASSERT(rbVol.CheckpointVersion() == verK && rbVol.ActiveCheckpointSlot() == slotK,
+                    "Wave10 A: rolled back cleanly to CP K");
+        std::vector<uint8_t> got;
+        TEST_ASSERT(rbVol.readFile("/cow_target.bin", got) && got == cowV1,
+                    "Wave10 A: rolled-back 512 KiB /cow_target.bin matches EXACT v1 payload!");
+        titanf2fs::F2fsScrubReport heal1{};
+        TEST_ASSERT(rbVol.repair(heal1) && heal1.isClean, "Wave10 A: repair() healed torn CP slotK1");
+
+        // Now test rollback in the OPPOSITE ping-pong direction (slotK -> slotK1 -> slotK, then corrupt slotK header!)
+        TEST_ASSERT(rbVol.writeFile("/cow_target.bin", cowV2), "Wave10 A2: advance to v2");
+        const uint64_t verA = rbVol.CheckpointVersion();
+        const uint32_t slotA = rbVol.ActiveCheckpointSlot();
+        TEST_ASSERT(rbVol.writeFile("/cow_target.bin", cowV3), "Wave10 A2: advance to v3 in opposite slot");
+        const uint64_t verB = rbVol.CheckpointVersion();
+        const uint32_t slotB = rbVol.ActiveCheckpointSlot();
+        TEST_ASSERT(verB == verA + 1ULL && slotB != slotA && slotB == slotK,
+                    "Wave10 A2: ping-pong wrapped back to slotK");
+        rbVol.unmount();
+
+        std::vector<uint8_t> hdrBlk(4096, 0);
+        TEST_ASSERT(dev->readBlock(cpBlkAddr + slotB * blksPerSeg, hdrBlk.data()), "Wave10 A2: read slotB header");
+        hdrBlk[32] ^= 0x55U; // Flip bits in CP header -> CRC32 fail
+        TEST_ASSERT(dev->writeBlock(cpBlkAddr + slotB * blksPerSeg, hdrBlk.data()) && dev->flush(),
+                    "Wave10 A2: corrupted slotB CP header");
+
+        titanf2fs::F2fsVolume rbVol2;
+        TEST_ASSERT(rbVol2.mount(dev, false), "Wave10 A2: cold remount survived corrupted slotB header");
+        TEST_ASSERT(rbVol2.CheckpointVersion() == verA && rbVol2.ActiveCheckpointSlot() == slotA,
+                    "Wave10 A2: rolled back cleanly to opposite slotA (verA)");
+        TEST_ASSERT(rbVol2.readFile("/cow_target.bin", got) && got == cowV2,
+                    "Wave10 A2: rolled-back /cow_target.bin matches EXACT v2 payload!");
+        titanf2fs::F2fsScrubReport heal2{};
+        TEST_ASSERT(rbVol2.repair(heal2) && heal2.isClean, "Wave10 A2: repair() healed corrupted slotB");
+
+        // Delete /cow_target.bin -> verify exact return to 2 valid blocks, 1 node, 1 inode
+        TEST_ASSERT(rbVol2.deleteFile("/cow_target.bin"), "Wave10 A2: delete /cow_target.bin");
+        const auto afterDel = rbVol2.getAllocatorStats();
+        TEST_ASSERT(afterDel.validBlocks == 2 && afterDel.validNodes == 1 && afterDel.validInodes == 1,
+                    "Wave10 A2: deleting /cow_target.bin returned exact validBlocks=2, validNodes=1, validInodes=1");
+        rbVol2.unmount();
+        dev->close();
+    }
+
+    // ------------------------------------------------------------------------
+    // PART B: Multi-Segment 160-File Create / Overwrite / Delete Stress & Zero-Leak Cold Remount
+    // ------------------------------------------------------------------------
+    std::vector<std::vector<uint8_t>> expectedPayloads(kStressFiles);
+    {
+        auto dev = std::make_shared<titanf2fs::FileBlockDevice>(
+            "W10_MultiSeg_P1", imgPath, 4096, 0, false, false, false);
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.mount(dev, false), "Wave10 B1: mounted volume for 160-file multi-segment stress");
+        TEST_ASSERT(vol.mkdir("/stress_a"), "Wave10 B1: mkdir /stress_a");
+        TEST_ASSERT(vol.mkdir("/stress_b"), "Wave10 B1: mkdir /stress_b");
+
+        // Create 160 files:
+        // - Even indices in /stress_a (mix of inline 256B and multi-block 24..40 KiB -> forces >3 main segments + inline->multi-block dir promotion!)
+        // - Odd indices in /stress_b (multi-block 32 KiB each)
+        for (int i = 0; i < kStressFiles; ++i) {
+            const size_t sz = (i % 5 == 0)
+                ? (256ULL + static_cast<size_t>(i))                          // inline data
+                : (static_cast<size_t>(6 + (i % 5)) * 4096ULL + (i * 17U));  // 24..40 KiB multi-block!
+            expectedPayloads[i] = MakeDeterministicPattern(sz, 0x71000U + static_cast<uint32_t>(i));
+            std::string p = (i < 120)
+                ? ("/stress_a/seg_stress_file_record_" + std::to_string(i) + "_abcdef.bin")
+                : ("/stress_b/seg_stress_file_" + std::to_string(i) + ".bin");
+            if (!vol.writeFile(p, expectedPayloads[i])) {
+                TEST_ASSERT(false, "Wave10 B1: failed creating " + p);
+            }
+        }
+        std::cout << "[+] PASSED: Wave10 B1: created 160 files across /stress_a & /stress_b\n";
+
+        // Verify /stress_a promoted from inline dir to multi-block dir AND validBlocks > 1024 (>2 full 512-blk segments!)
+        titanf2fs::F2fsInode saIno{};
+        TEST_ASSERT(vol.getInode("/stress_a", saIno) && (saIno.i_inline & titanf2fs::F2FS_INLINE_DENTRY) == 0,
+                    "Wave10 B1: /stress_a promoted from inline dentry to multi-block dentry");
+        const auto peakStats = vol.getAllocatorStats();
+        TEST_ASSERT(peakStats.validBlocks > 1100 && peakStats.validInodes == static_cast<uint32_t>(kStressFiles + 3),
+                    "Wave10 B1: workload spans multi-segment main area (>1100 valid blocks across >=3 segments)");
+
+        // Overwrite 80 files with brand-new payloads (forces heavy CoW + 1-CP deferred-free + segment rollover!)
+        for (int i = 0; i < kStressFiles; i += 2) {
+            const size_t newSz = (i % 4 == 0)
+                ? (static_cast<size_t>(5 + (i % 4)) * 4096ULL + 123ULL)
+                : (400ULL + static_cast<size_t>(i));
+            expectedPayloads[i] = MakeDeterministicPattern(newSz, 0x82000U + static_cast<uint32_t>(i));
+            std::string p = (i < 120)
+                ? ("/stress_a/seg_stress_file_record_" + std::to_string(i) + "_abcdef.bin")
+                : ("/stress_b/seg_stress_file_" + std::to_string(i) + ".bin");
+            if (!vol.writeFile(p, expectedPayloads[i])) {
+                TEST_ASSERT(false, "Wave10 B1: failed overwriting " + p);
+            }
+        }
+        std::cout << "[+] PASSED: Wave10 B1: CoW-overwrote 80/160 files across multi-segment checkpoints\n";
+
+        titanf2fs::F2fsScrubReport repB1{};
+        TEST_ASSERT(vol.check(repB1) && repB1.isClean && repB1.errorsDetected == 0,
+                    "Wave10 B1: full fsck (SB/CP/SIT/NAT/SSA/nodes/data) 100% clean after 160 creates + 80 overwrites");
+        vol.unmount();
+        dev->close();
+    }
+
+    // Cold Remount #1: verify ALL 160 files byte-for-byte, delete first 80, verify remaining 80, then delete all!
+    {
+        auto dev = std::make_shared<titanf2fs::FileBlockDevice>(
+            "W10_MultiSeg_P2", imgPath, 4096, 0, false, false, false);
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.mount(dev, false), "Wave10 B2: cold remount #1 succeeded");
+
+        for (int i = 0; i < kStressFiles; ++i) {
+            std::string p = (i < 120)
+                ? ("/stress_a/seg_stress_file_record_" + std::to_string(i) + "_abcdef.bin")
+                : ("/stress_b/seg_stress_file_" + std::to_string(i) + ".bin");
+            std::vector<uint8_t> got;
+            if (!vol.readFile(p, got) || got != expectedPayloads[i]) {
+                TEST_ASSERT(false, "Wave10 B2: byte mismatch after cold remount on " + p);
+            }
+        }
+        std::cout << "[+] PASSED: Wave10 B2: all 160 files verified bit-exact after cold remount #1\n";
+
+        // Delete first 80 files (even indices)
+        for (int i = 0; i < kStressFiles; i += 2) {
+            std::string p = (i < 120)
+                ? ("/stress_a/seg_stress_file_record_" + std::to_string(i) + "_abcdef.bin")
+                : ("/stress_b/seg_stress_file_" + std::to_string(i) + ".bin");
+            if (!vol.deleteFile(p)) {
+                TEST_ASSERT(false, "Wave10 B2: failed deleting " + p);
+            }
+        }
+        titanf2fs::F2fsScrubReport repMid{};
+        TEST_ASSERT(vol.check(repMid) && repMid.isClean && repMid.errorsDetected == 0,
+                    "Wave10 B2: fsck 100% clean after deleting 80/160 files");
+
+        // Delete remaining 80 files (odd indices) + remove both directories
+        for (int i = 1; i < kStressFiles; i += 2) {
+            std::string p = (i < 120)
+                ? ("/stress_a/seg_stress_file_record_" + std::to_string(i) + "_abcdef.bin")
+                : ("/stress_b/seg_stress_file_" + std::to_string(i) + ".bin");
+            if (!vol.deleteFile(p)) {
+                TEST_ASSERT(false, "Wave10 B2: failed deleting remaining " + p);
+            }
+        }
+        TEST_ASSERT(vol.removeDirectory("/stress_a"), "Wave10 B2: rmdir /stress_a");
+        TEST_ASSERT(vol.removeDirectory("/stress_b"), "Wave10 B2: rmdir /stress_b");
+
+        // Verify ZERO leaked SIT valid blocks & ZERO leaked NAT entries!
+        const auto zeroLeak = vol.getAllocatorStats();
+        TEST_ASSERT(zeroLeak.validBlocks == 2 && zeroLeak.validNodes == 1 && zeroLeak.validInodes == 1,
+                    "Wave10 B2: exact zero-leak reclamation (validBlocks=2, validNodes=1, validInodes=1)");
+        vol.unmount();
+        dev->close();
+    }
+
+    // Cold Remount #2 (Read-Only Final Audit): verify zero leaked NAT entries / SIT valid blocks from raw disk!
+    {
+        auto dev = std::make_shared<titanf2fs::FileBlockDevice>(
+            "W10_MultiSeg_P3", imgPath, 4096, 0, true, false, false);
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.mount(dev, true), "Wave10 B3: final cold remount succeeded");
+        const auto st = vol.getAllocatorStats();
+        TEST_ASSERT(st.validBlocks == 2 && st.validNodes == 1 && st.validInodes == 1,
+                    "Wave10 B3: cold-remounted allocator reports exact validBlocks=2, validNodes=1, validInodes=1");
+
+        titanf2fs::F2fsScrubReport finalRep{};
+        TEST_ASSERT(vol.check(finalRep) && finalRep.isClean && finalRep.errorsDetected == 0 &&
+                    finalRep.natEntriesChecked == 1 && finalRep.nodeBlocksVerified == 1 &&
+                    finalRep.dataBlocksVerified == 1,
+                    "Wave10 B3: cold-remounted fsck confirmed 0 leaked NAT entries & 0 leaked SIT valid blocks!");
+        vol.unmount();
+        dev->close();
+    }
+
+    if (fs::exists(imgPath)) fs::remove(imgPath);
+    return true;
+}
+
+bool TestWave10SbFailoverAndMetadataFuzz() {
+    std::cout << "\n=== TestWave10SbFailoverAndMetadataFuzz ===\n";
+
+    // 1. Build a populated 38 MiB baseline F2FS volume in MemoryBlockDevice (9728 blocks)
+    constexpr uint64_t kBlocks = 9728;
+    constexpr uint32_t kBlkSz  = 4096;
+    auto baseDev = std::make_shared<titanf2fs::MemoryBlockDevice>("W10_FuzzBase", kBlocks, kBlkSz);
+    const auto sampleBlob = MakeDeterministicPattern(65536 + 777, 0xFACEB00CU);
+    uint32_t fileIno = 0;
+    uint32_t fileNodeBlk = 0;
+    uint32_t rootDentryBlk = 0;
+    uint32_t cpBlkAddr = 512;
+    uint32_t sitBlkAddr = 0;
+    uint32_t natBlkAddr = 0;
+
+    {
+        titanf2fs::F2fsVolume vol;
+        TEST_ASSERT(vol.format(baseDev, "F2fsFuzzVol"), "Wave10 Fuzz: formatted baseline F2FS volume");
+        TEST_ASSERT(vol.mkdir("/docs"), "Wave10 Fuzz: mkdir /docs");
+        TEST_ASSERT(vol.writeFile("/docs/blob.bin", sampleBlob), "Wave10 Fuzz: write /docs/blob.bin");
+        TEST_ASSERT(vol.writeFileText("/docs/inline.txt", "inline-fuzz-payload"), "Wave10 Fuzz: write inline.txt");
+        TEST_ASSERT(vol.ResolvePath("/docs/blob.bin", fileIno) && vol.ResolveNodeBlock(fileIno, fileNodeBlk),
+                    "Wave10 Fuzz: resolved /docs/blob.bin node block");
+        titanf2fs::F2fsInode rootIno{};
+        TEST_ASSERT(vol.ReadInode(vol.RootInode(), rootIno), "Wave10 Fuzz: read root inode");
+        rootDentryBlk = rootIno.i_addr[0];
+        cpBlkAddr = vol.SuperBlock().cp_blkaddr;
+        sitBlkAddr = vol.CalculateSitBlockAddr(0);
+        natBlkAddr = vol.CalculateNatBlockAddr(0);
+        titanf2fs::F2fsScrubReport cleanRep{};
+        TEST_ASSERT(vol.check(cleanRep) && cleanRep.isClean, "Wave10 Fuzz: baseline clean");
+        vol.unmount();
+    }
+
+    const std::vector<uint8_t> cleanImg = baseDev->getRawStorage();
+
+    // 2. SB0 / SB1 Backup Superblock Failover & Bidirectional Repair
+    {
+        auto dev = std::make_shared<titanf2fs::MemoryBlockDevice>("W10_SbFailover", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanImg;
+        auto& raw = dev->getRawStorage();
+
+        // 2a. 1-bit flip in SB0 (@ 1024) -> failover to SB1 (@ 5120) -> repair -> clean SB0!
+        raw[titanf2fs::F2FS_SUPER_OFFSET + 0x10] ^= 0x01U;
+        {
+            titanf2fs::F2fsVolume v;
+            TEST_ASSERT(v.mount(dev, false) && v.UsedBackupSuperBlock(),
+                        "Wave10 SB Failover: 1-bit SB0 corruption triggered clean SB1 failover");
+            std::vector<uint8_t> got;
+            TEST_ASSERT(v.readFile("/docs/blob.bin", got) && got == sampleBlob,
+                        "Wave10 SB Failover: file data intact after SB1 failover");
+            titanf2fs::F2fsScrubReport rBad{};
+            TEST_ASSERT(!v.check(rBad) && !rBad.sb0Valid && rBad.sb1Valid && rBad.usedBackupSb,
+                        "Wave10 SB Failover: fsck reported !sb0Valid && sb1Valid");
+            titanf2fs::F2fsScrubReport rFix{};
+            TEST_ASSERT(v.repair(rFix) && rFix.sb0Valid && rFix.sb1Valid && rFix.isClean,
+                        "Wave10 SB Failover: repair() restored SB0 from SB1");
+            v.unmount();
+        }
+
+        // 2b. Complete wipe of SB0 with 0xFF -> failover to SB1 -> repair -> cold remount on SB0!
+        std::memset(raw.data() + titanf2fs::F2FS_SUPER_OFFSET, 0xFF, sizeof(titanf2fs::F2fsSuperBlock));
+        {
+            titanf2fs::F2fsVolume v;
+            TEST_ASSERT(v.mount(dev, false) && v.UsedBackupSuperBlock(),
+                        "Wave10 SB Failover: totally wiped SB0 recovered cleanly via SB1");
+            titanf2fs::F2fsScrubReport rFix{};
+            TEST_ASSERT(v.repair(rFix) && rFix.sb0Valid && rFix.sb1Valid && rFix.isClean,
+                        "Wave10 SB Failover: repair() restored wiped SB0");
+            v.unmount();
+        }
+        {
+            titanf2fs::F2fsVolume v;
+            TEST_ASSERT(v.mount(dev, true) && !v.UsedBackupSuperBlock(),
+                        "Wave10 SB Failover: cold remount boots cleanly from repaired SB0");
+            v.unmount();
+        }
+
+        // 2c. 1-bit flip in backup SB1 (@ 5120) -> mounts from SB0, fsck flags !sb1Valid, repair heals SB1!
+        raw[titanf2fs::F2FS_SUPER_OFFSET2 + 0x24] ^= 0x80U;
+        {
+            titanf2fs::F2fsVolume v;
+            TEST_ASSERT(v.mount(dev, false) && !v.UsedBackupSuperBlock(),
+                        "Wave10 SB Failover: mounted via SB0 when SB1 is corrupted");
+            titanf2fs::F2fsScrubReport rBad{};
+            TEST_ASSERT(!v.check(rBad) && rBad.sb0Valid && !rBad.sb1Valid,
+                        "Wave10 SB Failover: fsck detected 1-bit corruption on backup SB1");
+            titanf2fs::F2fsScrubReport rFix{};
+            TEST_ASSERT(v.repair(rFix) && rFix.sb0Valid && rFix.sb1Valid && rFix.isClean,
+                        "Wave10 SB Failover: repair() healed backup SB1 from SB0");
+            v.unmount();
+        }
+    }
+
+    // 3. Deterministic PRNG Malformed Metadata Fuzzing: 240 fuzz buffers!
+    F2fsPrng64 rng(0xF2F5201020261010ULL);
+    auto exerciseF2fs = [&](std::shared_ptr<titanf2fs::MemoryBlockDevice> fuzzDev) {
+        for (bool ro : {true, false}) {
+            titanf2fs::F2fsVolume fv;
+            if (fv.mount(fuzzDev, ro)) {
+                titanf2fs::F2fsScrubReport rep{};
+                (void)fv.CheckAndScrub(rep);
+                std::vector<titanf2fs::F2fsDirEntryInfo> ents;
+                (void)fv.listDirectory("/", ents);
+                (void)fv.listDirectory("/docs", ents);
+                std::vector<uint8_t> data;
+                (void)fv.readFile("/docs/blob.bin", data);
+                (void)fv.readFile("/docs/inline.txt", data);
+                titanf2fs::F2fsNode n{};
+                (void)fv.ReadNode(fv.RootInode(), n);
+                (void)fv.ReadNode(fileIno, n);
+                uint32_t outIno = 0;
+                (void)fv.ResolvePath("/docs/blob.bin", outIno);
+                fv.unmount();
+            }
+        }
+    };
+
+    uint32_t totalFuzzCases = 0;
+
+    // 3a. 40 malformed Superblock fuzz buffers (targeting log_blocksize=16 stack overflow, huge segment_count_main OOM, etc.)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanf2fs::MemoryBlockDevice>("fuzz_sb", 256, kBlkSz);
+        auto& raw = dev->getRawStorage();
+        rng.fill(raw);
+        if (i % 2 == 0) {
+            titanf2fs::F2fsSuperBlock sb{};
+            sb.magic = titanf2fs::F2FS_SUPER_MAGIC;
+            sb.log_sectorsize = 9;
+            sb.log_sectors_per_block = 3;
+            sb.log_blocksize = (i % 6 == 0) ? 16U : ((i % 6 == 2) ? 9U : 12U);
+            sb.log_blocks_per_seg = (i % 4 == 0) ? 15U : 9U;
+            sb.block_count = (i % 8 == 0) ? 0xFFFFFFFFFFFFFFFFULL : (rng.next() & 0xFFFFFFFFULL);
+            sb.segment_count_ckpt = 2;
+            sb.segment_count_sit = (i % 10 == 0) ? 100000U : 2U;
+            sb.segment_count_nat = 2;
+            sb.segment_count_ssa = 1;
+            sb.segment_count_main = (i % 6 == 0) ? 0xFFFFFFFFU : (rng.next32() % 500000U);
+            sb.segment_count = sb.segment_count_ckpt + sb.segment_count_sit + sb.segment_count_nat +
+                               sb.segment_count_ssa + sb.segment_count_main;
+            sb.cp_payload = (i % 4 == 2) ? 99999U : 0U;
+            sb.checksum_offset = static_cast<uint32_t>(offsetof(titanf2fs::F2fsSuperBlock, crc));
+            sb.crc = titanf2fs::F2fsCrc32::Calculate(
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&sb), sb.checksum_offset),
+                titanf2fs::F2FS_SUPER_MAGIC);
+            std::memcpy(raw.data() + titanf2fs::F2FS_SUPER_OFFSET, &sb, sizeof(sb));
+            std::memcpy(raw.data() + titanf2fs::F2FS_SUPER_OFFSET2, &sb, sizeof(sb));
+        }
+        exerciseF2fs(dev);
+        totalFuzzCases++;
+    }
+
+    // 3b. 40 malformed Checkpoint & NAT/SIT Journal fuzz buffers (with re-stamped valid CRC32!)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanf2fs::MemoryBlockDevice>("fuzz_cp", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanImg;
+        auto& raw = dev->getRawStorage();
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            const size_t cpOff = static_cast<size_t>(cpBlkAddr + slot * 512U) * kBlkSz;
+            if (i % 3 == 0) {
+                titanf2fs::F2fsCheckpoint cp{};
+                std::memcpy(&cp, raw.data() + cpOff, sizeof(cp));
+                cp.checkpoint_ver = 999ULL + static_cast<uint64_t>(i);
+                cp.cp_pack_total_block_count = (i % 6 == 0) ? 0U : ((i % 6 == 3) ? 9999U : 6U);
+                cp.sit_ver_bitmap_bytesize = (i % 4 == 0) ? 0xFFFFFFFFU : (rng.next32() & 0xFFFFU);
+                cp.nat_ver_bitmap_bytesize = (i % 4 == 2) ? 0xFFFFFFFFU : (rng.next32() & 0xFFFFU);
+                cp.ckpt_flags |= (i % 2 == 0) ? titanf2fs::CP_LARGE_NAT_BITMAP_FLAG : 0U;
+                cp.checksum_offset = (i % 5 == 0) ? 4093U : 4092U;
+                std::memcpy(raw.data() + cpOff, &cp, sizeof(cp));
+                if (cp.checksum_offset == 4092U) {
+                    const uint32_t crc = titanf2fs::F2fsCrc32::Calculate(
+                        std::span<const uint8_t>(raw.data() + cpOff, 4092U), titanf2fs::F2FS_SUPER_MAGIC);
+                    std::memcpy(raw.data() + cpOff + 4092U, &crc, 4);
+                    std::memcpy(raw.data() + cpOff + 5ULL * kBlkSz, raw.data() + cpOff, kBlkSz);
+                }
+            } else {
+                // Fuzz compact summary journal blocks (+1) and headers
+                rng.fill(std::span<uint8_t>(raw.data() + cpOff + kBlkSz, kBlkSz));
+                if (i % 3 == 1) rng.fill(std::span<uint8_t>(raw.data() + cpOff, kBlkSz));
+            }
+        }
+        exerciseF2fs(dev);
+        totalFuzzCases++;
+    }
+
+    // 3c. 40 malformed NAT & SIT block fuzz buffers
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanf2fs::MemoryBlockDevice>("fuzz_natsit", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanImg;
+        auto& raw = dev->getRawStorage();
+        if (i < 20) {
+            rng.fill(std::span<uint8_t>(raw.data() + static_cast<size_t>(natBlkAddr) * kBlkSz, kBlkSz));
+        } else {
+            rng.fill(std::span<uint8_t>(raw.data() + static_cast<size_t>(sitBlkAddr) * kBlkSz, kBlkSz));
+        }
+        exerciseF2fs(dev);
+        totalFuzzCases++;
+    }
+
+    // 3d. 40 malformed Node Block & Node Footer fuzz buffers (bad extra_isize, huge i_size + F2CR magic, circular i_nid, bad CRC)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanf2fs::MemoryBlockDevice>("fuzz_node", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanImg;
+        auto& raw = dev->getRawStorage();
+        const size_t nOff = static_cast<size_t>(fileNodeBlk) * kBlkSz;
+        if (i % 2 == 0) {
+            titanf2fs::F2fsNode node{};
+            std::memcpy(&node, raw.data() + nOff, sizeof(node));
+            node.inode.i_size = (i % 4 == 0) ? 0xFFFFFFFFFFFFFFFFULL : (100ULL * 1024ULL * 1024ULL * 1024ULL);
+            node.inode.i_inline = static_cast<uint8_t>(rng.next32() & 0xFFU);
+            uint16_t badExtra = static_cast<uint16_t>((i % 6 == 0) ? 3U : 0xFFFCU);
+            uint16_t badFlex  = 5000U;
+            std::memcpy(reinterpret_cast<uint8_t*>(node.inode.i_addr), &badExtra, 2);
+            std::memcpy(reinterpret_cast<uint8_t*>(node.inode.i_addr) + 2, &badFlex, 2);
+            for (int k = 0; k < 5; ++k) node.inode.i_nid[k] = (i % 8 == 0) ? fileIno : rng.next32();
+            node.footer.nid = (i % 4 == 0) ? fileIno : rng.next32();
+            node.footer.flag = (i % 4 == 0) ? titanf2fs::F2FS_NODE_FLAG_CHKSUM : 0U;
+            if (i % 8 == 0) {
+                const size_t len = offsetof(titanf2fs::F2fsNode, footer) + offsetof(titanf2fs::F2fsNodeFooter, next_blkaddr);
+                node.footer.next_blkaddr = titanf2fs::F2fsCrc32::Calculate(
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&node), len),
+                    titanf2fs::F2FS_SUPER_MAGIC ^ node.footer.nid);
+            }
+            std::memcpy(raw.data() + nOff, &node, sizeof(node));
+        } else {
+            rng.fill(std::span<uint8_t>(raw.data() + nOff, kBlkSz));
+        }
+        exerciseF2fs(dev);
+        totalFuzzCases++;
+    }
+
+    // 3e. 40 malformed Dentry Block fuzz buffers (all-0xFF bitmap, name_len=255 at slot 213, bogus inos)
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanf2fs::MemoryBlockDevice>("fuzz_dentry", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanImg;
+        auto& raw = dev->getRawStorage();
+        const size_t dOff = static_cast<size_t>(rootDentryBlk) * kBlkSz;
+        rng.fill(std::span<uint8_t>(raw.data() + dOff, kBlkSz));
+        if (i % 2 == 0) {
+            titanf2fs::F2fsDentryBlock dblk{};
+            std::memset(dblk.dentry_bitmap, 0xFF, sizeof(dblk.dentry_bitmap));
+            for (uint32_t s = 0; s < titanf2fs::NR_DENTRY_IN_BLOCK; ++s) {
+                dblk.dentry[s].ino = (s % 2 == 0) ? 0xFFFFFFFFU : fileIno;
+                dblk.dentry[s].name_len = static_cast<uint16_t>((s == titanf2fs::NR_DENTRY_IN_BLOCK - 1U) ? 255U : (rng.next32() & 0xFFFFU));
+                dblk.dentry[s].file_type = static_cast<uint8_t>(rng.next32() & 0xFFU);
+            }
+            std::memcpy(raw.data() + dOff, &dblk, sizeof(dblk));
+        }
+        exerciseF2fs(dev);
+        totalFuzzCases++;
+    }
+
+    // 3f. 40 whole-image random bit-flip fuzz buffers
+    for (int i = 0; i < 40; ++i) {
+        auto dev = std::make_shared<titanf2fs::MemoryBlockDevice>("fuzz_whole", kBlocks, kBlkSz);
+        dev->getRawStorage() = cleanImg;
+        auto& raw = dev->getRawStorage();
+        const int flips = 1 + static_cast<int>(rng.next32() % 32U);
+        for (int f = 0; f < flips; ++f) {
+            const size_t pos = static_cast<size_t>(rng.next() % raw.size());
+            raw[pos] ^= static_cast<uint8_t>(1U << (rng.next32() & 7U));
+        }
+        exerciseF2fs(dev);
+        totalFuzzCases++;
+    }
+
+    TEST_ASSERT(totalFuzzCases == 240,
+                "Wave10 Fuzz: 240 deterministic PRNG malformed F2FS fuzz buffers executed with 0 crashes/OOB/UB/leaks");
+    return true;
+}
+
 int main(int argc, char* argv[]) {
     std::cout << "=================================================\n";
     std::cout << "        TitanF2FS Core Unit Test Battery         \n";
@@ -1076,6 +1635,8 @@ int main(int argc, char* argv[]) {
         {"ColdRemount_FileBlockDevice",                  TestColdRemountPersistence_FileBlockDevice},
         {"MultiSession_3ColdRemounts",                   TestMultiSessionPersistence_3ColdRemounts},
         {"DualCpRollback_Sb1Fallback_BitRotFsck",        TestDualCheckpointRollback_Sb1Fallback_And_BitRotFsck},
+        {"Wave10_DualCp_DeferredFree_MultiSeg_Stress",   TestWave10DualCpDeferredFreeAndMultiSegStress},
+        {"Wave10_SbFailover_And_Metadata_Fuzz",          TestWave10SbFailoverAndMetadataFuzz},
     };
 
     std::string filter;

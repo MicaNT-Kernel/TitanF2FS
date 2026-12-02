@@ -117,3 +117,5 @@ add_test(NAME TitanF2FS_ColdRemount_MemoryBlockDevice               COMMAND tita
 add_test(NAME TitanF2FS_ColdRemount_FileBlockDevice                 COMMAND titanf2fs_tests --test ColdRemount_FileBlockDevice)
 add_test(NAME TitanF2FS_MultiSession_3ColdRemounts                  COMMAND titanf2fs_tests --test MultiSession_3ColdRemounts)
 add_test(NAME TitanF2FS_DualCpRollback_Sb1Fallback_BitRotFsck       COMMAND titanf2fs_tests --test DualCpRollback_Sb1Fallback_BitRotFsck)
+add_test(NAME TitanF2FS_Wave10_DualCp_DeferredFree_MultiSeg_Stress  COMMAND titanf2fs_tests --test Wave10_DualCp_DeferredFree_MultiSeg_Stress)
+add_test(NAME TitanF2FS_Wave10_SbFailover_And_Metadata_Fuzz         COMMAND titanf2fs_tests --test Wave10_SbFailover_And_Metadata_Fuzz)
